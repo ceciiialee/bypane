@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
@@ -46,6 +47,7 @@ import { runHooksSubcommand, runSetupWizard } from "../src/setup.ts"
 import { BYPANE_SKILL_MD, discoverSkillTargets, installSkillTo, removeSkillFrom } from "../src/skill.ts"
 import { MAX_LOG_LINES, WorkspaceStore } from "../src/state.ts"
 import { openActivityEntry } from "../src/activity-surface.ts"
+import { parseUnifiedDiff } from "../src/diff.ts"
 import {
   checkForUpdate,
   detectInstallMethod,
@@ -2591,4 +2593,257 @@ test("Update checker compares semver, caches for 24h, detects install methods, u
   const narrow = createTestApp({ columns: 44, rows: 16, theme: bypaneTheme, view: ui.view, keys: ui.keys })
   const narrowFooter = narrow.screen()[15] ?? ""
   assert.ok(narrowFooter.includes("↑ 0.6.2"), `Expected compact update badge in narrow footer, got: ${narrowFooter}`)
+})
+
+test("bypane_ui patchState updates agent-computed fields without resetting human-edited controls or cancelling active waiters", async () => {
+  const session = `bypane-test-uipatch-${process.pid}`
+  const store = new WorkspaceStore(session)
+  const ui = createBypaneUi(store, "/tmp/test.sock")
+  const app = createTestApp({ columns: 86, rows: 22, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const driver = createAgent(app, { allow: ui.allowAgentStep })
+  const server = startIpcServer(
+    session,
+    createIpcHandler(
+      store,
+      () => driver,
+      () => {
+        app.frame.redraw()
+        app.settle()
+      },
+    ),
+  )
+
+  try {
+    // 1. Start a blocking UI with initial slider jobs=2 and metric p99=31.
+    const waitCall = handleMcpToolCall(
+      session,
+      "bypane_ui",
+      {
+        id: "bench",
+        title: "Worker Bench",
+        wait: true,
+        timeoutMs: 4000,
+        state: { jobs: 2, p99: 31 },
+        root: {
+          type: "col",
+          gap: 1,
+          children: [
+            { type: "slider", bind: "jobs", label: "Jobs", min: 1, max: 8, step: 1 },
+            { type: "stat", label: "Measured p99", value: "{{p99}} ms" },
+            { type: "button", action: "keep", label: "Keep", submit: true },
+          ],
+        },
+      },
+      false,
+    )
+    await waitForCondition(() => store.hasUiWaiter("bench"))
+
+    // 2. Human moves Jobs slider from 2 -> 3.
+    app.press("right")
+    let surf = store.get("bench")
+    assert.ok(surf && surf.kind === "ui")
+    assert.equal(surf.state.jobs, 3)
+
+    // 3. Agent sends a patchState-only update (no root/title) with new measured p99=18.
+    const patchRes = await handleMcpToolCall(
+      session,
+      "bypane_ui",
+      {
+        id: "bench",
+        patchState: { p99: 18, lastRunJobs: 3 },
+      },
+      false,
+    )
+    assert.equal(patchRes.isError, false)
+
+    surf = store.get("bench")
+    assert.ok(surf && surf.kind === "ui")
+    assert.equal(surf.title, "Worker Bench")
+    assert.equal(surf.state.jobs, 3, "human slider edit must be preserved")
+    assert.equal(surf.state.p99, 18, "patchState must overwrite agent-computed key")
+    assert.equal(surf.state.lastRunJobs, 3)
+    assert.equal(store.hasUiWaiter("bench"), true, "non-blocking patchState must keep waiter alive")
+    assert.ok(app.screen().join("\n").includes("18 ms"))
+
+    // 4. Full refresh with both `state` (defaults) and `patchState` preserves human jobs=3 while updating p99=14.
+    const hybridRes = await handleMcpToolCall(
+      session,
+      "bypane_ui",
+      {
+        id: "bench",
+        state: { jobs: 2, p99: 99 },
+        patchState: { p99: 14 },
+      },
+      false,
+    )
+    assert.equal(hybridRes.isError, false)
+    surf = store.get("bench")
+    assert.ok(surf && surf.kind === "ui")
+    assert.equal(surf.state.jobs, 3)
+    assert.equal(surf.state.p99, 14)
+
+    // 5. Human submits -> blocking caller receives updated state { jobs: 3, p99: 14, lastRunJobs: 3 }.
+    store.submitUi("bench", "keep")
+    const out = await waitCall
+    assert.equal(out.isError, false)
+    const parsed = JSON.parse(out.text) as {
+      submission: { status: string; action: string; state: { jobs: number; p99: number; lastRunJobs: number } }
+    }
+    assert.equal(parsed.submission.status, "submitted")
+    assert.equal(parsed.submission.state.jobs, 3)
+    assert.equal(parsed.submission.state.p99, 14)
+    assert.equal(parsed.submission.state.lastRunJobs, 3)
+  } finally {
+    server.close()
+  }
+})
+
+test("Unified diff surface renders git diffs and untracked files, toggles with Activity/File via d/f, and supports drag-quote batch notes", async () => {
+  // 1. Parser sanity check on standalone unified diff
+  const parsedSample = parseUnifiedDiff(
+    "diff --git a/src/a.ts b/src/a.ts\nindex 111..222 100644\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n const a = 1\n-const b = 2\n+const b = 20\n+const c = 30\n export { a, b }\n",
+  )
+  assert.equal(parsedSample.added, 2)
+  assert.equal(parsedSample.removed, 1)
+  assert.deepEqual(parsedSample.files, ["src/a.ts"])
+
+  // 2. Real git repo with a modified tracked file and an untracked new file
+  const repoDir = mkdtempSync(join(tmpdir(), "bypane-diff-repo-"))
+  const srcDir = join(repoDir, "src")
+  mkdirSync(srcDir, { recursive: true })
+  const trackedFile = join(srcDir, "app.ts")
+  const untrackedFile = join(srcDir, "fresh.ts")
+
+  try {
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+    git(["init"])
+    git(["config", "user.email", "test@bypane.dev"])
+    git(["config", "user.name", "bypane test"])
+    writeFileSync(trackedFile, "export function calc(x: number) {\n  return x + 1\n}\n")
+    git(["add", "."])
+    git(["commit", "-m", "initial"])
+
+    // Modify tracked file and add untracked file
+    writeFileSync(trackedFile, "export function calc(x: number) {\n  const doubled = x * 2\n  return doubled + 1\n}\n")
+    writeFileSync(untrackedFile, "export const fresh = true\n")
+
+    const store = new WorkspaceStore("test-diff-batch")
+    const sent: string[] = []
+    const ui = createBypaneUi(store, "/tmp/test.sock", {
+      onSendFeedback: (_s, summary) => {
+        sent.push(summary)
+        return { ok: true, via: "test" }
+      },
+    })
+    const app = createTestApp({ columns: 92, rows: 24, mouse: true, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+
+    // Open Activity with edited file, press 'd' -> opens unified diff tab!
+    store.ingestActivity(
+      [
+        {
+          id: "ev-1",
+          ts: Date.now(),
+          source: "hook",
+          kind: "edit",
+          status: "done",
+          title: "Edited src/app.ts",
+          path: trackedFile,
+          added: 2,
+          removed: 1,
+        },
+      ],
+      { surfaceId: "activity", title: "Activity", focus: true },
+    )
+    app.frame.redraw()
+    app.settle()
+
+    // Switch to Files view ('v') so src/app.ts is highlighted directly, then press 'd' for diff.
+    app.press("v")
+    app.press("d")
+    const diffSurf = store.activeSurface()
+    assert.ok(diffSurf && diffSurf.kind === "diff", `Expected diff surface, got ${diffSurf?.kind}`)
+    assert.equal(diffSurf.added, 2)
+    assert.equal(diffSurf.removed, 1)
+    assert.equal(diffSurf.base, "HEAD")
+    const diffScreen = app.screen().join("\n")
+    assert.ok(diffScreen.includes("doubled = x * 2"))
+    assert.ok(diffScreen.includes("+2 -1"))
+
+    // Press 'f' on diff -> opens full file tab; press 'd' on file -> returns to diff tab!
+    app.press("f")
+    assert.equal(store.activeSurface()?.kind, "file")
+    app.press("d")
+    const activeDiff = store.activeSurface()
+    assert.ok(activeDiff && activeDiff.kind === "diff")
+    assert.equal(activeDiff.id, diffSurf.id)
+
+    // Drag-select an added line in the diff viewport and queue a comment via 'c'.
+    const hitAdd = app.find("const doubled = x * 2")
+    assert.ok(hitAdd, "Expected added line rendered in diff viewport")
+    app.input(sgrDrag(hitAdd.x, hitAdd.y, hitAdd.x + "const doubled".length - 1, hitAdd.y))
+    assert.ok(activeDiff.selection?.text.includes("const doubled"))
+    assert.equal(activeDiff.selection?.startLine, 2)
+
+    // Queue note #1 with 'c' -> NOT sent immediately!
+    app.press("c")
+    app.type("rename doubled to scaled")
+    app.press("enter")
+    assert.equal(sent.length, 0, "queued note must not send immediately")
+    assert.equal(activeDiff.notes.length, 1)
+    assert.equal(activeDiff.notes[0]!.sentAt, undefined)
+    assert.ok(app.screen().join("\n").includes("1 queued"))
+    assert.ok((app.screen()[23] ?? "").includes("Queued note (1 pending)"))
+    store.toast = null
+    app.frame.redraw()
+    app.settle()
+    assert.ok((app.screen()[23] ?? "").includes("s send 1 note"))
+
+    // Queue note #2 by opening 'n' and toggling to Queue mode with Ctrl+Q!
+    const hitRet = app.find("return doubled + 1")
+    assert.ok(hitRet)
+    app.input(sgrDrag(hitRet.x, hitRet.y, hitRet.x + "return doubled".length - 1, hitRet.y))
+    app.press("n")
+    app.press("ctrl+q")
+    app.type("guard negative x")
+    app.press("enter")
+    assert.equal(sent.length, 0, "Ctrl+Q toggled queue mode must not send immediately")
+    assert.equal(activeDiff.notes.length, 2)
+    store.toast = null
+    app.frame.redraw()
+    app.settle()
+    assert.ok((app.screen()[23] ?? "").includes("s send 2 notes"))
+
+    // Press 's' ONCE -> sends both queued notes together in one structured batch!
+    app.press("s")
+    assert.equal(sent.length, 1)
+    assert.ok(sent[0]!.includes("Notes (2):"))
+    assert.ok(sent[0]!.includes("rename doubled to scaled"))
+    assert.ok(sent[0]!.includes("guard negative x"))
+    assert.ok(sent[0]!.includes("L2"))
+    assert.ok(sent[0]!.includes("L3"))
+    assert.ok(activeDiff.notes.every((n) => n.sentAt !== undefined))
+
+    // Pressing 's' again does NOT duplicate already-sent notes.
+    app.press("s")
+    assert.equal(sent.length, 2)
+    assert.ok(!sent[1]!.includes("rename doubled to scaled"))
+
+    // Untracked newly created file still produces a clean green synthetic diff.
+    const newDiff = store.present({ id: "diff-new", kind: "diff", path: untrackedFile })
+    assert.equal(newDiff.kind, "diff")
+    assert.equal(newDiff.added, 1)
+    assert.equal(newDiff.removed, 0)
+    assert.ok(newDiff.diff.includes("+export const fresh = true"))
+
+    // Receipt for diff is compact (< 1 KB).
+    const receipt = JSON.stringify(store.serializeReceipt(activeDiff))
+    assert.ok(Buffer.byteLength(receipt, "utf8") < 1024)
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true })
+  }
 })

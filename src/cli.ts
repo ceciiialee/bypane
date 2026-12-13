@@ -48,6 +48,7 @@ Usage:
   bypane hooks <setup|status|remove|auto-open>   Manage zero-token Activity Log hooks & auto-open toggle
   bypane activity [title] [--kind <k>] [--open]  Open Activity rail, or push an agent milestone/phase/note
   bypane show <file[:start[-end]]> [flags]       Show Markdown, code, image, or binary QuickLook
+  bypane diff [path] [--base HEAD|staged]        Show unified git diff (or piped stdin diff)
   bypane md [text] [--title <t>] [--id <id>]     Show Markdown (arg or stdin; --reset-checklist)
   bypane table [file] [--title <t>] [--id <id>]  Show JSON/CSV/TSV table (file or stdin)
   bypane chart --series name:1,2,3 [flags]       Show braille chart (flags or JSON stdin)
@@ -167,6 +168,7 @@ function parseArgv(argv: string[]): ParsedArgs {
     "hook",
     "activity",
     "show",
+    "diff",
     "md",
     "markdown",
     "table",
@@ -1061,6 +1063,29 @@ async function main(): Promise<void> {
     return
   }
 
+  if (parsed.command === "diff") {
+    const targetPath = parsed.positionals[0]
+    const base = strFlag(parsed.flags, "base")
+    const pipedDiff = !targetPath && !process.stdin.isTTY ? await readStdinAll() : ""
+    const payload: PresentInput = {
+      id: strFlag(parsed.flags, "id"),
+      kind: "diff",
+      title: strFlag(parsed.flags, "title"),
+      ...(pipedDiff.trim() ? { diff: pipedDiff } : {}),
+      ...(targetPath ? { path: resolve(targetPath) } : {}),
+      ...(base ? { base } : {}),
+      origin,
+      focus,
+    }
+    const res = await sendIpc(session, { id: reqId, op: "present", payload }, { autoDock })
+    if (!res.ok) {
+      process.stderr.write(`Error: ${res.error}\n`)
+      process.exit(1)
+    }
+    process.stdout.write(`${JSON.stringify(res.data)}\n`)
+    return
+  }
+
   if (parsed.command === "md" || parsed.command === "markdown") {
     const inline = parsed.positionals.join(" ")
     const content = inline || (await readStdinAll())
@@ -1262,28 +1287,58 @@ async function main(): Promise<void> {
 
   if (parsed.command === "ui") {
     const file = parsed.positionals[0]
-    const raw = (file ? readFileSync(resolve(file), "utf8") : await readStdinAll()).trim()
-    if (!raw) {
-      process.stderr.write('Usage: cat ui.json | bypane ui [--id <id>] [--title <t>] [--wait]\n')
+    const idFlag = strFlag(parsed.flags, "id")
+    const patchRaw = strFlag(parsed.flags, "patch-state")
+    let patchFromFlag: Record<string, unknown> | undefined
+    if (patchRaw !== undefined) {
+      try {
+        const parsedPatch = JSON.parse(patchRaw) as unknown
+        if (!parsedPatch || typeof parsedPatch !== "object" || Array.isArray(parsedPatch)) {
+          throw new Error("--patch-state must be a JSON object")
+        }
+        patchFromFlag = parsedPatch as Record<string, unknown>
+      } catch (err) {
+        process.stderr.write(`Error parsing --patch-state JSON: ${(err as Error).message}\n`)
+        process.exit(1)
+      }
+    }
+
+    const raw = (file ? readFileSync(resolve(file), "utf8") : idFlag && patchFromFlag ? "" : await readStdinAll()).trim()
+    if (!raw && !(idFlag && patchFromFlag)) {
+      process.stderr.write(
+        'Usage: cat ui.json | bypane ui [--id <id>] [--title <t>] [--wait]\n' +
+          '   or: bypane ui --id <existing-id> --patch-state \'{"p99":18}\'\n',
+      )
       process.exit(1)
     }
-    const spec = JSON.parse(raw) as Record<string, unknown>
+    const spec = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
     const isBareNode = typeof spec.type === "string" && !("root" in spec) && !("body" in spec)
     const root = (isBareNode ? spec : (spec.root ?? spec.body)) as UiNode | undefined
-    if (!root || typeof root !== "object" || typeof root.type !== "string") {
-      process.stderr.write("Error: UI spec must include a valid root/body node with a `type` field.\n")
+    const specPatch =
+      spec.patchState && typeof spec.patchState === "object" && !Array.isArray(spec.patchState)
+        ? (spec.patchState as Record<string, unknown>)
+        : undefined
+    const patchState =
+      specPatch || patchFromFlag ? { ...(specPatch ?? {}), ...(patchFromFlag ?? {}) } : undefined
+    const resolvedId = idFlag ?? (typeof spec.id === "string" ? spec.id : undefined)
+
+    if ((!root || typeof root !== "object" || typeof root.type !== "string") && !(resolvedId && patchState)) {
+      process.stderr.write(
+        "Error: UI spec must include a valid root/body node with a `type` field (or pass --id with --patch-state).\n",
+      )
       process.exit(1)
     }
     const wait = Boolean(parsed.flags.wait || spec.wait)
     const payload: PresentUiInput = {
-      id: strFlag(parsed.flags, "id") ?? (typeof spec.id === "string" ? spec.id : undefined),
+      id: resolvedId,
       kind: "ui",
-      title: strFlag(parsed.flags, "title") ?? (typeof spec.title === "string" ? spec.title : "Interactive UI"),
-      root,
+      title: strFlag(parsed.flags, "title") ?? (typeof spec.title === "string" ? spec.title : undefined),
+      ...(root ? { root } : {}),
       state:
         spec.state && typeof spec.state === "object" && !Array.isArray(spec.state)
           ? (spec.state as Record<string, unknown>)
           : undefined,
+      ...(patchState ? { patchState } : {}),
       preserveState: typeof spec.preserveState === "boolean" ? spec.preserveState : undefined,
       wait,
       origin,

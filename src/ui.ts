@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import {
   center,
   CheckboxGroup,
@@ -42,10 +43,12 @@ import {
   cycleActivityViewMode,
   drawActivitySurface,
   findHighlightedActivityEntry,
+  openActivityDiff,
   toggleActivityExpandAll,
 } from "./activity-surface.ts"
 import { AppHostManager } from "./app-host.ts"
 import { loadDemoSurfaces } from "./demo.ts"
+import { extractDiffSelectionMeta } from "./diff.ts"
 import { focusOriginPane, openExternally, sendToOriginPane } from "./multiplexer.ts"
 import {
   type DragSelection,
@@ -59,6 +62,7 @@ import type {
   AppSurface,
   AskSurface,
   ChartSurface,
+  DiffSurface,
   FileSurface,
   ImageSurface,
   LogSurface,
@@ -108,6 +112,7 @@ export function createBypaneUi(
   hooks: BypaneUiHooks = {},
 ): BypaneUiController {
   let noteDialogOpen = false
+  let noteQueueMode = false
   let noteDraft = ""
   let helpOpen = false
   let filterFocused = false
@@ -128,14 +133,14 @@ export function createBypaneUi(
   function clearSelection(surface: Surface | undefined): void {
     if (!surface) return
     dragSelections.delete(surface.id)
-    if (surface.kind === "markdown" || surface.kind === "file") {
+    if (surface.kind === "markdown" || surface.kind === "file" || surface.kind === "diff") {
       surface.selection = undefined
     }
   }
 
   function attachTextSelection(
     frame: Frame,
-    surface: MarkdownSurface | FileSurface,
+    surface: MarkdownSurface | FileSurface | DiffSurface,
     vpRect: Rect,
     offset: number,
     scrollTo: (next: number) => void,
@@ -144,6 +149,7 @@ export function createBypaneUi(
     layoutWidth: number,
     joinWrapped: boolean,
     trackLineNumbers: boolean,
+    mapSelectionLines?: (startRow: number, endRow: number) => { startLine?: number; endLine?: number; filePath?: string },
   ): void {
     let sel = dragSelections.get(surface.id)
     if (sel && joinWrapped && sel.layoutWidth !== layoutWidth) {
@@ -203,16 +209,14 @@ export function createBypaneUi(
               }
               dragSelections.set(surface.id, wordSel)
               const extracted = extractSelectionText(plainLines, wordSel, joinWrapped)
-              surface.selection = extracted.text
-                ? {
-                    text: extracted.text,
-                    ...(trackLineNumbers
-                      ? { startLine: extracted.startRow + 1, endLine: extracted.endRow + 1 }
-                      : {}),
-                  }
-                : undefined
+              const loc = mapSelectionLines
+                ? mapSelectionLines(extracted.startRow, extracted.endRow)
+                : trackLineNumbers
+                  ? { startLine: extracted.startRow + 1, endLine: extracted.endRow + 1 }
+                  : {}
+              surface.selection = extracted.text ? { text: extracted.text, ...loc } : undefined
               if (surface.selection) {
-                store.setToast("Selected word — press 'n' to comment, 'y' to copy, Esc to clear", "info", 2600)
+                store.setToast("Selected word — 'n' send note, 'c' queue note, 'y' copy, Esc clear", "info", 2600)
               }
               return true
             }
@@ -242,14 +246,12 @@ export function createBypaneUi(
           cur.focusRow = docRow
           cur.focusCol = docCol
           const extracted = extractSelectionText(plainLines, cur, joinWrapped)
-          surface.selection = extracted.text
-            ? {
-                text: extracted.text,
-                ...(trackLineNumbers
-                  ? { startLine: extracted.startRow + 1, endLine: extracted.endRow + 1 }
-                  : {}),
-              }
-            : undefined
+          const loc = mapSelectionLines
+            ? mapSelectionLines(extracted.startRow, extracted.endRow)
+            : trackLineNumbers
+              ? { startLine: extracted.startRow + 1, endLine: extracted.endRow + 1 }
+              : {}
+          surface.selection = extracted.text ? { text: extracted.text, ...loc } : undefined
           return true
         }
 
@@ -259,16 +261,14 @@ export function createBypaneUi(
             surface.selection = undefined
           } else {
             const extracted = extractSelectionText(plainLines, cur, joinWrapped)
-            surface.selection = extracted.text
-              ? {
-                  text: extracted.text,
-                  ...(trackLineNumbers
-                    ? { startLine: extracted.startRow + 1, endLine: extracted.endRow + 1 }
-                    : {}),
-                }
-              : undefined
+            const loc = mapSelectionLines
+              ? mapSelectionLines(extracted.startRow, extracted.endRow)
+              : trackLineNumbers
+                ? { startLine: extracted.startRow + 1, endLine: extracted.endRow + 1 }
+                : {}
+            surface.selection = extracted.text ? { text: extracted.text, ...loc } : undefined
             if (surface.selection) {
-              store.setToast("Selected fragment — press 'n' to comment, 'y' to copy, Esc to clear", "info", 2600)
+              store.setToast("Selected fragment — 'n' send note, 'c' queue note, 'y' copy, Esc clear", "info", 2600)
             }
           }
           return true
@@ -521,20 +521,27 @@ export function createBypaneUi(
 
   function drawNotesStrip(frame: Frame, rect: Rect, surface: Surface) {
     if (rect.rows <= 0 || surface.notes.length === 0) return
+    const pendingCount = surface.notes.filter((n) => n.sentAt === undefined).length
     rule(frame, rect.y, rect)
-    text(frame, rect.x + 1, rect.y, ` Notes (${surface.notes.length}) `, frame.theme.primary, rect)
-    const avail = Math.max(8, rect.columns - 4)
+    const header =
+      pendingCount > 0
+        ? ` Notes (${surface.notes.length} · ${pendingCount} queued · press 's' to send) `
+        : ` Notes (${surface.notes.length}) `
+    text(frame, rect.x + 1, rect.y, truncate(header, Math.max(10, rect.columns - 2)), frame.theme.primary, rect)
+    const avail = Math.max(8, rect.columns - 5)
     const maxCtx = Math.max(10, Math.floor(avail * 0.45))
     for (let i = 0; i < Math.min(rect.rows - 1, surface.notes.length); i++) {
       const note = surface.notes[surface.notes.length - 1 - i]!
-      const bullet = note.sentAt !== undefined ? "✓" : "•"
+      const isQueued = note.sentAt === undefined
+      const bullet = isQueued ? "●" : "✓"
       const line = note.context ? `[${truncate(note.context, maxCtx)}] ${note.text}` : note.text
+      text(frame, rect.x + 2, rect.y + 1 + i, bullet, isQueued ? { fg: "#f5a623", bold: true } : frame.theme.muted, rect)
       text(
         frame,
-        rect.x + 2,
+        rect.x + 4,
         rect.y + 1 + i,
-        `${bullet} ${truncate(line, avail)}`,
-        frame.theme.muted,
+        truncate(line, avail),
+        isQueued ? { fg: "#e6edf7" } : frame.theme.muted,
         rect,
       )
     }
@@ -707,6 +714,169 @@ export function createBypaneUi(
                 vp.rect.columns,
                 false,
                 true,
+              )
+            }),
+        )
+      }
+    }
+
+    if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
+  }
+
+  function drawDiffSurface(frame: Frame, body: Rect, surface: DiffSurface) {
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+    const [metaRow, sepRow, contentArea, noteArea] = split(body, "rows", [1, 1, -1, notesRows])
+
+    if (metaRow) {
+      const leftLabel =
+        surface.path ?? (surface.files.length === 1 ? surface.files[0]! : surface.title)
+      const filesPart = surface.files.length > 1 ? ` · ${surface.files.length} files` : ""
+      const basePart = surface.base ? `${surface.base} · ` : ""
+      const addStr = `+${surface.added}`
+      const delStr = `-${surface.removed}`
+      const rightPlain = `${basePart}${addStr} ${delStr}${filesPart}`
+      const rightW = widthOf(rightPlain)
+      text(
+        frame,
+        metaRow.x + 1,
+        metaRow.y,
+        truncate(leftLabel, Math.max(10, metaRow.columns - rightW - 5)),
+        frame.theme.heading,
+        metaRow,
+      )
+      let rx = metaRow.x + metaRow.columns - rightW - 1
+      if (basePart) rx = text(frame, rx, metaRow.y, basePart, frame.theme.muted, metaRow)
+      rx = text(frame, rx, metaRow.y, addStr, { fg: "#5fd787", bold: true }, metaRow)
+      rx = text(frame, rx, metaRow.y, " ", frame.theme.muted, metaRow)
+      rx = text(frame, rx, metaRow.y, delStr, { fg: "#ff7a90", bold: true }, metaRow)
+      if (filesPart) text(frame, rx, metaRow.y, filesPart, frame.theme.muted, metaRow)
+    }
+    if (sepRow) rule(frame, sepRow.y, sepRow)
+
+    if (contentArea && contentArea.rows > 0) {
+      if (surface.error || surface.lines.length === 0) {
+        const card = center(
+          contentArea,
+          Math.min(60, Math.max(26, contentArea.columns - 4)),
+          Math.min(7, contentArea.rows),
+        )
+        const inside = drawBox(frame.cells, card, {
+          title: surface.error ? "Diff Unavailable" : `No Changes (${surface.base ?? "HEAD"})`,
+          style: frame.styles.style(surface.error ? frame.theme.destructive : frame.theme.border),
+        })
+        let y = inside.y
+        text(
+          frame,
+          inside.x + 1,
+          y++,
+          truncate(
+            surface.error || `Working tree matches ${surface.base ?? "HEAD"}.`,
+            Math.max(8, inside.columns - 2),
+          ),
+          surface.error ? frame.theme.destructive : frame.theme.muted,
+          inside,
+        )
+        if (surface.path && y + 1 < inside.y + inside.rows) {
+          text(frame, inside.x + 1, y + 1, "Press [f] to open the full file", frame.theme.primary, inside)
+        }
+      } else {
+        const plainLines = surface.lines.map((l) => l.text)
+        let maxNum = 1
+        for (const l of surface.lines) {
+          if (l.oldLine && l.oldLine > maxNum) maxNum = l.oldLine
+          if (l.newLine && l.newLine > maxNum) maxNum = l.newLine
+        }
+        const numW = Math.max(3, String(maxNum).length)
+        const dualGutter = contentArea.columns >= 64
+        const gutterW = dualGutter ? numW * 2 + 4 : numW + 3
+
+        ScrollArea.Root(
+          frame,
+          {
+            id: `diff-scroll-${surface.id}`,
+            label: `${surface.title} diff`,
+            total: surface.lines.length,
+          },
+          (area) =>
+            ScrollArea.Viewport(area, inset(contentArea, [0, 1]), (vp) => {
+              const offset = vp.api.offset()
+              const codeStartX = vp.rect.x + gutterW + 2
+              for (let row = 0; row < vp.rect.rows && offset + row < surface.lines.length; row++) {
+                const dl = surface.lines[offset + row]!
+                const y = vp.rect.y + row
+                const rowRect: Rect = { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }
+
+                if (dl.kind === "file") {
+                  paint(frame, rowRect, { bg: "#171e2b" })
+                  text(
+                    frame,
+                    vp.rect.x + 1,
+                    y,
+                    truncate(`── ${dl.text} ──`, Math.max(8, vp.rect.columns - 2)),
+                    { fg: "#82aaff", bold: true, bg: "#171e2b" },
+                    vp.rect,
+                  )
+                  continue
+                }
+                if (dl.kind === "hunk") {
+                  paint(frame, rowRect, { bg: "#141d2e" })
+                  text(
+                    frame,
+                    vp.rect.x + 1,
+                    y,
+                    truncate(dl.text, Math.max(8, vp.rect.columns - 2)),
+                    { fg: "#89ddff", bg: "#141d2e" },
+                    vp.rect,
+                  )
+                  continue
+                }
+                if (dl.kind === "meta") {
+                  text(frame, codeStartX, y, dl.text, frame.theme.muted, vp.rect)
+                  continue
+                }
+
+                const rowBg = dl.kind === "add" ? "#10271b" : dl.kind === "del" ? "#2a1419" : undefined
+                if (rowBg) paint(frame, rowRect, { bg: rowBg })
+
+                const oldStr = dl.oldLine !== undefined ? String(dl.oldLine).padStart(numW, " ") : " ".repeat(numW)
+                const newStr = dl.newLine !== undefined ? String(dl.newLine).padStart(numW, " ") : " ".repeat(numW)
+                const gutterText = dualGutter
+                  ? `${oldStr} ${newStr} │`
+                  : `${(dl.newLine ?? dl.oldLine) !== undefined ? String(dl.newLine ?? dl.oldLine).padStart(numW, " ") : " ".repeat(numW)} │`
+                const gutterStyle: StyleInput = rowBg
+                  ? { fg: dl.kind === "add" ? "#5fd787" : "#ff7a90", bg: rowBg }
+                  : frame.theme.muted
+                text(frame, vp.rect.x, y, gutterText, gutterStyle, vp.rect)
+
+                const signStyle: StyleInput =
+                  dl.kind === "add"
+                    ? { fg: "#5fd787", bold: true, bg: "#10271b" }
+                    : dl.kind === "del"
+                      ? { fg: "#ff7a90", bold: true, bg: "#2a1419" }
+                      : frame.theme.muted
+                text(frame, vp.rect.x + gutterW, y, dl.sign || " ", signStyle, vp.rect)
+
+                const codeStyle: StyleInput | 0 =
+                  dl.kind === "add"
+                    ? { fg: "#d7f7e2", bg: "#10271b" }
+                    : dl.kind === "del"
+                      ? { fg: "#ffd7de", bg: "#2a1419" }
+                      : 0
+                text(frame, codeStartX, y, dl.text, codeStyle, vp.rect)
+              }
+
+              attachTextSelection(
+                frame,
+                surface,
+                vp.rect,
+                offset,
+                (n) => vp.api.scrollTo(n),
+                plainLines,
+                codeStartX,
+                vp.rect.columns,
+                false,
+                false,
+                (startRow, endRow) => extractDiffSelectionMeta(surface, startRow, endRow),
               )
             }),
         )
@@ -1351,17 +1521,25 @@ export function createBypaneUi(
     if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
   }
 
-  function openNote(frame: Frame) {
+  function openNote(frame: Frame, queue = false) {
     noteDraft = ""
+    noteQueueMode = queue
     noteDialogOpen = true
     frame.focused = ""
   }
 
   function drawPhuxActions(frame: Frame, rect: Rect, active: Surface) {
     const width = Math.floor((rect.columns - 3) / 2)
+    const pendingCount = active.notes.filter((n) => n.sentAt === undefined).length
+    const sendLabel =
+      pendingCount > 0
+        ? `Paste ${pendingCount} ${pendingCount === 1 ? "note" : "notes"}`
+        : active.origin?.phux
+          ? "Paste to origin"
+          : "Copy feedback"
     const actions = [
-      { title: "+ Note", run: () => openNote(frame) },
-      { title: active.origin?.phux ? "Paste to origin" : "Copy feedback", run: () => triggerSendFeedback(frame, active) },
+      { title: "+ Note", run: () => openNote(frame, false) },
+      { title: sendLabel, run: () => triggerSendFeedback(frame, active) },
     ]
     actions.forEach(({ title, run }, index) => {
       const hit = { x: rect.x + 1 + index * (width + 1), y: rect.y + 1, columns: width, rows: 2 }
@@ -1393,25 +1571,30 @@ export function createBypaneUi(
     }
 
     const hints: string[] = []
+    const pendingNotes = active ? active.notes.filter((n) => n.sentAt === undefined).length : 0
     if (!active) {
       hints.push("d demo", "? help", "q quit")
     } else {
-      if ((active.kind === "markdown" || active.kind === "file") && active.selection?.text) {
-        hints.push("n comment selection", "y copy", "Esc clear")
+      if ((active.kind === "markdown" || active.kind === "file" || active.kind === "diff") && active.selection?.text) {
+        hints.push("n send note", "c queue note", "y copy", "Esc clear")
       } else {
         if (store.surfaces.length > 1) hints.push(`1-${Math.min(9, store.surfaces.length)} tabs`)
         if (active.kind === "table" || active.kind === "log" || active.kind === "activity") hints.push("/ filter")
-        if (active.kind === "activity") hints.push("v view", "Space expand", "Enter open")
+        if (active.kind === "activity") hints.push("v view", "Space expand", "Enter open", "d diff")
         if (active.kind === "table") hints.push("r sort", "y copy")
-        if (active.kind === "file" || active.kind === "image") hints.push("o open")
+        if (active.kind === "file") hints.push("d diff", "o open")
+        if (active.kind === "diff" && active.path) hints.push("f file", "o open")
+        if (active.kind === "image") hints.push("o open")
         if (active.kind === "markdown" && active.checklist.length > 0) hints.push("Tab checks")
-        if (active.kind === "markdown" || (active.kind === "file" && !active.binary)) hints.push("drag select")
+        if (active.kind === "markdown" || (active.kind === "file" && !active.binary) || active.kind === "diff") {
+          hints.push("drag select")
+        }
         if (active.kind === "ui") hints.push(...uiFooterHints(active.root))
         if (active.kind === "app" && active.hints && active.hints.length > 0) hints.push(...active.hints)
         if (active.kind === "app" && active.captureKeys) {
-          hints.push("Ctrl+E note", "Ctrl+S send", "Ctrl+W close", "?")
+          hints.push("Ctrl+E note", pendingNotes > 0 ? `Ctrl+S send ${pendingNotes}` : "Ctrl+S send", "Ctrl+W close", "?")
         } else {
-          hints.push("n note", "s send")
+          hints.push("n note", "c queue", pendingNotes > 0 ? `s send ${pendingNotes} ${pendingNotes === 1 ? "note" : "notes"}` : "s send")
           if (active.origin?.paneId && active.origin.mux !== "phux") hints.push("g origin")
           hints.push("w close", "?")
         }
@@ -1430,7 +1613,14 @@ export function createBypaneUi(
     }
     const badgeWidth = badge ? widthOf(badge) : 0
     const hintBudget = badge ? Math.max(8, innerWidth - badgeWidth - 2) : innerWidth
-    text(frame, rect.x + 1, barY, truncate(hints.join(" · "), hintBudget), frame.theme.muted, rect)
+    text(
+      frame,
+      rect.x + 1,
+      barY,
+      truncate(hints.join(" · "), hintBudget),
+      pendingNotes > 0 ? frame.theme.primary : frame.theme.muted,
+      rect,
+    )
     if (badge) {
       text(frame, rect.x + rect.columns - badgeWidth - 1, barY, badge, frame.theme.primary, rect)
     }
@@ -1440,13 +1630,14 @@ export function createBypaneUi(
     if (noteDialogOpen) {
       const active = store.activeSurface()
       const noteCtx = active ? captureNoteContext(active) : undefined
-      const dialogRect = center(frame.rect, Math.min(60, Math.max(28, frame.rect.columns - 6)), noteCtx ? 8 : 7)
+      const pendingBefore = active ? active.notes.filter((n) => n.sentAt === undefined).length : 0
+      const dialogRect = center(frame.rect, Math.min(64, Math.max(30, frame.rect.columns - 6)), noteCtx ? 9 : 8)
       Dialog.Root(
         frame,
         {
           id: "note-dialog",
-          label: "Add note",
-          title: `Note on ${active ? truncate(active.title, 26) : "surface"}`,
+          label: noteQueueMode ? "Queue note" : "Add note",
+          title: `${noteQueueMode ? "Queue note" : "Note"} on ${active ? truncate(active.title, 24) : "surface"}`,
           open: noteDialogOpen,
           onOpenChange: (open) => {
             noteDialogOpen = open
@@ -1454,18 +1645,24 @@ export function createBypaneUi(
         },
         (dlg) =>
           Dialog.Content(dlg, dialogRect, (content) => {
+            const prevTrap = frame.traps[frame.traps.length - 1]
+            if (prevTrap) {
+              frame.traps[frame.traps.length - 1] = (k) => {
+                if (matchesShortcut(k, "ctrl+q")) {
+                  noteQueueMode = !noteQueueMode
+                  return true
+                }
+                return prevTrap(k)
+              }
+            }
             const inner = inset(content.rect, [0, 1])
             const canAutoSend = Boolean(active && (active.origin?.paneId || hooks.onSendFeedback))
-            text(
-              frame,
-              inner.x,
-              inner.y,
-              canAutoSend
-                ? "Leave feedback for the agent (Enter sends · Esc closes):"
-                : "Leave feedback for the agent (Enter saves · Esc closes):",
-              frame.theme.muted,
-              inner,
-            )
+            const promptLine = noteQueueMode
+              ? "Queue note for batch send (Enter queues · Ctrl+Q send-now · Esc closes):"
+              : canAutoSend
+                ? "Leave feedback (Enter sends now · Ctrl+Q queue · Esc closes):"
+                : "Leave feedback (Enter saves · Esc closes):"
+            text(frame, inner.x, inner.y, truncate(promptLine, inner.columns), frame.theme.muted, inner)
             if (noteCtx) {
               const prefixEnd = text(frame, inner.x, inner.y + 1, "Scope: ", frame.theme.primary, inner)
               text(
@@ -1477,6 +1674,7 @@ export function createBypaneUi(
                 inner,
               )
             }
+            const inputY = inner.y + (noteCtx ? 3 : 2)
             Input.Root(
               frame,
               {
@@ -1490,10 +1688,15 @@ export function createBypaneUi(
                 onSubmit: (val) => {
                   const created = active ? store.addNote(active.id, val) : null
                   if (active && created) {
-                    if (active.origin?.paneId || hooks.onSendFeedback) {
+                    if (!noteQueueMode && (active.origin?.paneId || hooks.onSendFeedback)) {
                       triggerSendFeedback(frame, active, created)
                     } else {
-                      store.setToast("Note saved (press 's' to copy)", "success")
+                      const queued = active.notes.filter((n) => n.sentAt === undefined).length
+                      store.setToast(
+                        `Queued note (${queued} pending) — press 's' to send all`,
+                        "success",
+                        3000,
+                      )
                     }
                     clearSelection(active)
                   }
@@ -1504,11 +1707,56 @@ export function createBypaneUi(
               (root) =>
                 Input.Field(root, {
                   x: inner.x,
-                  y: inner.y + (noteCtx ? 3 : 2),
+                  y: inputY,
                   columns: Math.max(8, inner.columns),
                   rows: 1,
                 }),
             )
+            // Clickable mode selector pills right below the input (works in every terminal, keyboard toggle: Ctrl+Q)
+            const modeY = inputY + 2
+            if (modeY < inner.y + inner.rows) {
+              const sendPill = !noteQueueMode ? "● Send now" : "○ Send now"
+              const queuePill = noteQueueMode
+                ? `● Queue for batch${pendingBefore > 0 ? ` (${pendingBefore})` : ""}`
+                : `○ Queue for batch${pendingBefore > 0 ? ` (${pendingBefore})` : ""}`
+              const sendEnd = text(
+                frame,
+                inner.x,
+                modeY,
+                sendPill,
+                !noteQueueMode ? frame.theme.primary : frame.theme.muted,
+                inner,
+              )
+              const queueX = sendEnd + 3
+              const queueEnd = text(
+                frame,
+                queueX,
+                modeY,
+                queuePill,
+                noteQueueMode ? { fg: "#f5a623", bold: true } : frame.theme.muted,
+                inner,
+              )
+              if (frame.mouse) {
+                frame.regions.push({
+                  rect: { x: inner.x, y: modeY, columns: Math.max(1, sendEnd - inner.x), rows: 1 },
+                  owner: frame.owner,
+                  trapped: frame.trapDepth > 0,
+                  press: () => {
+                    noteQueueMode = false
+                  },
+                  mouse: null,
+                })
+                frame.regions.push({
+                  rect: { x: queueX, y: modeY, columns: Math.max(1, queueEnd - queueX), rows: 1 },
+                  owner: frame.owner,
+                  trapped: frame.trapDepth > 0,
+                  press: () => {
+                    noteQueueMode = true
+                  },
+                  mouse: null,
+                })
+              }
+            }
           }),
       )
     }
@@ -1534,9 +1782,11 @@ export function createBypaneUi(
               ["Tab", "Cycle focus (body / checklist / filter / tabs)"],
               ["/  or  Ctrl+F", "Filter table, log, or activity live"],
               ["v / Space / Enter", "Activity: switch view, expand group, open file"],
+              ["d / f", "Open git diff (from Activity/file) / open full file (from diff)"],
               ["r", "Cycle sort column / direction (tables)"],
-              ["n  or  Ctrl+E", "Attach a note to the active surface"],
-              ["s  or  Ctrl+S", "Push structured feedback back to agent pane"],
+              ["n  or  Ctrl+E", "Send an instant note to the agent"],
+              ["c", "Queue a comment for batch send ('s' sends all together)"],
+              ["s  or  Ctrl+S", "Push state + queued notes back to agent pane"],
               ["o  or  Ctrl+O", "Open file/image on host (rex open / open)"],
               ["g", "Jump to origin on supported multiplexers"],
               ["y", "Copy selected row / path / feedback to clipboard"],
@@ -1572,6 +1822,8 @@ export function createBypaneUi(
         drawMarkdownSurface(frame, bodyRect, active)
       } else if (active.kind === "file") {
         drawFileSurface(frame, bodyRect, active)
+      } else if (active.kind === "diff") {
+        drawDiffSurface(frame, bodyRect, active)
       } else if (active.kind === "image") {
         drawImageSurface(frame, bodyRect, active)
       } else if (active.kind === "table") {
@@ -1614,6 +1866,7 @@ export function createBypaneUi(
   }
 
   function triggerSendFeedback(frame: Frame, active: Surface, singleNote?: SurfaceNote) {
+    const unsentBefore = singleNote ? 1 : active.notes.filter((n) => n.sentAt === undefined).length
     const summary = formatFeedbackSummary(active, singleNote ? { singleNote } : undefined)
     const res = hooks.onSendFeedback
       ? hooks.onSendFeedback(active, summary)
@@ -1628,8 +1881,13 @@ export function createBypaneUi(
         }
       }
       store.setToast(
-        res.via === "phux paste" ? "Pasted in origin · not submitted"
-          : singleNote ? `Sent note via ${res.via}` : `Sent feedback via ${res.via}`,
+        res.via === "phux paste"
+          ? "Pasted in origin · not submitted"
+          : singleNote
+            ? `Sent note via ${res.via}`
+            : unsentBefore > 1
+              ? `Sent ${unsentBefore} notes via ${res.via}`
+              : `Sent feedback via ${res.via}`,
         "success",
       )
     } else {
@@ -1646,7 +1904,7 @@ export function createBypaneUi(
   function triggerOpenExternal(active: Surface) {
     let targetPath: string | undefined
     let targetTitle = active.title
-    if (active.kind === "file" || active.kind === "image") {
+    if (active.kind === "file" || active.kind === "image" || active.kind === "diff") {
       targetPath = active.path
     } else if (active.kind === "activity") {
       const { entry } = findHighlightedActivityEntry(active)
@@ -1675,7 +1933,7 @@ export function createBypaneUi(
         frame.focused = ""
         return true
       }
-      if (active && (active.kind === "markdown" || active.kind === "file") && active.selection) {
+      if (active && (active.kind === "markdown" || active.kind === "file" || active.kind === "diff") && active.selection) {
         clearSelection(active)
         return true
       }
@@ -1696,9 +1954,7 @@ export function createBypaneUi(
 
     // Ctrl shortcuts work reliably even from inside Lists / Tables (never collide with typeahead or Ctrl+N/P nav).
     if ((matchesShortcut(key, "ctrl+e") || matchesShortcut(key, "alt+n")) && active) {
-      noteDraft = ""
-      noteDialogOpen = true
-      frame.focused = ""
+      openNote(frame, false)
       return true
     }
     if (matchesShortcut(key, "ctrl+s") && active) {
@@ -1751,7 +2007,11 @@ export function createBypaneUi(
       return true
     }
     if (ch === "n" && active) {
-      openNote(frame)
+      openNote(frame, false)
+      return true
+    }
+    if (ch === "c" && active) {
+      openNote(frame, true)
       return true
     }
     if (ch === "s" && active) {
@@ -1768,7 +2028,7 @@ export function createBypaneUi(
       return true
     }
     if (ch === "y" && active) {
-      if ((active.kind === "markdown" || active.kind === "file") && active.selection?.text) {
+      if ((active.kind === "markdown" || active.kind === "file" || active.kind === "diff") && active.selection?.text) {
         frame.copy(active.selection.text)
         store.setToast("Copied selected fragment to clipboard", "success", 1800)
         return true
@@ -1810,6 +2070,47 @@ export function createBypaneUi(
     if (ch === "e" && active?.kind === "activity") {
       const expanded = toggleActivityExpandAll(active)
       store.setToast(expanded ? "Expanded all groups" : "Collapsed all groups", "info", 1400)
+      return true
+    }
+    if (ch === "d" && active?.kind === "activity") {
+      const { entry } = findHighlightedActivityEntry(active)
+      if (entry) {
+        return openActivityDiff(store, active, entry)
+      }
+      return false
+    }
+    if (ch === "d" && active?.kind === "file") {
+      const tabId = `diff-${createHash("sha256").update(active.path).digest("hex").slice(0, 12)}`
+      const opened = store.present({
+        id: tabId,
+        kind: "diff",
+        path: active.path,
+        origin: active.origin,
+        focus: true,
+      })
+      if (opened.kind === "diff" && opened.error) {
+        store.setToast(`Diff unavailable: ${opened.error}`, "error", 2400)
+      } else if (opened.kind === "diff") {
+        store.setToast(
+          opened.lines.length > 0
+            ? `Opened diff: ${opened.title} (+${opened.added} -${opened.removed})`
+            : `No changes vs ${opened.base ?? "HEAD"}`,
+          "info",
+          2000,
+        )
+      }
+      return true
+    }
+    if (ch === "f" && active?.kind === "diff" && active.path) {
+      const tabId = `file-${createHash("sha256").update(active.path).digest("hex").slice(0, 12)}`
+      const opened = store.present({
+        id: tabId,
+        kind: "file",
+        path: active.path,
+        origin: active.origin,
+        focus: true,
+      })
+      store.setToast(`Opened ${opened.title}`, "info", 1800)
       return true
     }
     if (ch === "w" && active) {

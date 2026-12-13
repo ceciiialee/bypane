@@ -47,7 +47,7 @@ export function readCurrentVersion(): string {
   } catch {
     // Fall back below.
   }
-  return "0.6.2"
+  return "0.7.0"
 }
 
 interface ParsedSemver {

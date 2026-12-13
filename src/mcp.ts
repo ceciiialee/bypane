@@ -20,9 +20,9 @@ function readPackageVersion(): string {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
       version?: string
     }
-    return typeof pkg.version === "string" ? pkg.version : "0.6.2"
+    return typeof pkg.version === "string" ? pkg.version : "0.7.0"
   } catch {
-    return "0.6.2"
+    return "0.7.0"
   }
 }
 
@@ -45,10 +45,12 @@ const TOOLS: McpToolDef[] = [
       required: ["kind"],
       properties: {
         id: { type: "string", description: "Stable surface ID to update an existing tab in place." },
-        kind: { type: "string", enum: ["markdown", "file", "image", "table", "chart", "log", "ui", "app"] },
+        kind: { type: "string", enum: ["markdown", "file", "diff", "image", "table", "chart", "log", "ui", "app"] },
         title: { type: "string", description: "Short tab title." },
         focus: { type: "boolean", description: "Whether to focus this tab (default true for new tabs)." },
         content: { type: "string", description: "Markdown or inline text content (for kind=markdown or file)." },
+        diff: { type: "string", description: "Unified diff text (for kind=diff; omit to compute via git diff)." },
+        base: { type: "string", description: "Git ref to diff against (for kind=diff; default HEAD, or 'staged')." },
         resetChecklist: {
           type: "boolean",
           description: "For kind=markdown: clear preserved human checkbox edits and apply incoming checklist states verbatim.",
@@ -106,16 +108,23 @@ const TOOLS: McpToolDef[] = [
       "Render a custom generative terminal UI in bypane using composable tui-sdk primitives: layout (col, row, box, divider), visuals (text, badge, stat, markdown, meter, sparkline, chart, canvas, table), and interactive controls (slider, toggle, segmented, select, checkboxes, input, timeline [steps|gantt], button). Supports safe reactive `{{expr}}` templates and formula-driven charts/meters. Set `wait: true` with a `submit: true` button for human-gated submission.",
     inputSchema: {
       type: "object",
-      required: ["title", "root"],
       properties: {
-        id: { type: "string", description: "Stable surface ID to update in place." },
+        id: { type: "string", description: "Stable surface ID to update in place (or patch state on an existing UI)." },
         title: { type: "string", description: "Short tab title." },
         root: {
           type: "object",
           description:
-            "Root UiNode tree (e.g. `{ type: 'col', gap: 1, children: [...] }`). Controls bind to `state[bind]`; text/stat/meter/chart support `{{expr}}` expressions (math: min, max, clamp, round, sqrt, fixed, sin, cos).",
+            "Root UiNode tree (e.g. `{ type: 'col', gap: 1, children: [...] }`). Omit when sending a `patchState`-only update to an existing `id`. Controls bind to `state[bind]`; text/stat/meter/chart support `{{expr}}` expressions (math: min, max, clamp, round, sqrt, fixed, sin, cos).",
         },
-        state: { type: "object", description: "Initial state values bound to interactive controls." },
+        state: {
+          type: "object",
+          description: "Initial state values bound to interactive controls (preserved human edits win when preserveState=true).",
+        },
+        patchState: {
+          type: "object",
+          description:
+            "State keys to overwrite on an existing UI surface without resetting human-edited controls (e.g. live benchmark results or status).",
+        },
         preserveState: { type: "boolean", description: "Preserve user edits on in-place updates (default true)." },
         wait: {
           type: "boolean",
@@ -379,9 +388,10 @@ export async function handleMcpToolCall(
     const payload: PresentUiInput = {
       id: typeof args.id === "string" ? args.id : undefined,
       kind: "ui",
-      title: typeof args.title === "string" ? args.title : "Interactive UI",
-      root,
+      title: typeof args.title === "string" ? args.title : undefined,
+      ...(root ? { root } : {}),
       state: isObj(args.state) ? args.state : undefined,
+      patchState: isObj(args.patchState) ? args.patchState : undefined,
       preserveState: typeof args.preserveState === "boolean" ? args.preserveState : undefined,
       wait: Boolean(args.wait),
       origin,

@@ -25,7 +25,8 @@ any of the following:
 | Situation | Tool / Command | Why instead of chat |
 | :--- | :--- | :--- |
 | Plan or checklist (3+ steps) | `bypane_present` (`markdown`) / `bypane md` | User checks off `- [ ]` tasks and comments without scrolling away |
-| Asking user to review a doc, README, config, or code range | `bypane_present` (`file`/`markdown`) / `bypane show path:start-end` | User can drag-select any phrase or lines and press `n` to quote-comment |
+| Asking user to review a doc, README, config, or code range | `bypane_present` (`file`/`markdown`) / `bypane show path:start-end` | User can drag-select any phrase or lines and press `n` (send) or `c` (queue batch) |
+| Reviewing git changes or a unified diff | `bypane_present` (`diff`) / `bypane diff [path]` | Colorized hunks with line numbers, drag-to-quote comments, and batched `s` send |
 | Comparing 3+ options, benchmarks, or rows | `bypane_present` (`table`) / `bypane table` | Live `/` filter, `r` numeric sort, row selection |
 | Time-series, latency, or benchmark metrics | `bypane_present` (`chart`) / `bypane chart` | Braille line chart with min/max/last stats |
 | Screenshot, PDF, video, or archive | `bypane_present` (`image`/`file`) / `bypane show <path>` | Inline PNG preview + `o` opens remotely on host (`rex open`) |
@@ -57,9 +58,10 @@ on `PATH`); both talk to the exact same workspace socket.
 ### Quick CLI recipes
 
 ```bash
-# Review docs, highlighted code ranges, screenshots, or binary files
+# Review docs, highlighted code ranges, git diffs, screenshots, or binary files
 bypane show README.md --id readme
 bypane show src/server.ts:40-85 --id server
+bypane diff src/server.ts --id server-diff
 bypane show screenshot.png --caption "After layout fix"
 bypane show report.pdf
 
@@ -91,7 +93,7 @@ bypane state plan
 
 <!-- failed: SKILL.md omitted node/expression schemas so agents had to guess prop names on first use (2026-12-06); outcome: self-contained schema enables first-try valid UIs; n=1 -->
 
-Pass `{ id?, title, state?, root, wait?, preserveState? }` (`wait: true` blocks until the human presses a `submit: true` button).
+Pass `{ id?, title?, state?, patchState?, root?, wait?, preserveState? }` (`wait: true` blocks until the human presses a `submit: true` button; pass `id` + `patchState` without `root` to update agent-computed fields without overwriting human-edited controls).
 
 - **Layout:** `col { gap?, children }`, `row { gap?, children }`, `box { title?, child | children }`, `divider { label? }`
 - **Display:** `text { content, tone? }`, `badge { text, tone? }`, `stat { label, value, delta?, tone? }`, `markdown { content }`, `meter { label?, value, min, max, format?, tone? }`, `sparkline { label?, values }`, `chart { title?, unit?, min?, max?, series: [{ name, values: number[] | { points, expr }, color? }] }`, `canvas { ... }`, `table { columns, rows, bind? }`
