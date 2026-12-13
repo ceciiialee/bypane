@@ -134,12 +134,28 @@ function sanitizeWatch(watch: unknown): Record<string, unknown> | undefined {
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-function normalizeElement(el: unknown): unknown {
+function collectHorizontalChildren(elements: unknown): Set<string> {
+  const horizontal = new Set<string>()
+  if (!isRecord(elements)) return horizontal
+  for (const rawEl of Object.values(elements)) {
+    if (!isRecord(rawEl) || rawEl.type !== "Stack") continue
+    if (isRecord(rawEl.props) && rawEl.props.direction === "horizontal" && Array.isArray(rawEl.children)) {
+      for (const childKey of rawEl.children) {
+        if (typeof childKey === "string") horizontal.add(childKey)
+      }
+    }
+  }
+  return horizontal
+}
+
+function normalizeElement(el: unknown, inHorizontalStack = false): unknown {
   if (!isRecord(el) || typeof el.type !== "string") return el
   const props = isRecord(el.props) ? { ...el.props } : {}
-  const autoSize = defaultCustomSize(el.type, props)
-  if (autoSize !== undefined) {
-    props.size = autoSize
+  if (!inHorizontalStack) {
+    const autoSize = defaultCustomSize(el.type, props)
+    if (autoSize !== undefined) {
+      props.size = autoSize
+    }
   }
   const normalized: Record<string, unknown> = {
     ...el,
@@ -160,14 +176,17 @@ function normalizeElement(el: unknown): unknown {
 /**
  * Clones a `@json-render/tui` spec and fills in intrinsic `props.size` defaults
  * for bypane's custom controls (`Slider`, `Toggle`, `Segmented`, `Timeline`)
- * since `@json-render/tui`'s layout engine treats unknown types as flex (-1).
+ * in vertical layouts, since `@json-render/tui`'s layout engine treats unknown
+ * types as flex (-1). Children of horizontal stacks stay flex so they do not
+ * collapse to row-sized column widths.
  */
 export function normalizeSpecForBypane(spec: Spec): Spec {
   const cloned = cloneJson(spec)
+  const horizontalChildren = collectHorizontalChildren(cloned.elements)
   const elements: Spec["elements"] = {}
   if (isRecord(cloned.elements)) {
     for (const [key, rawEl] of Object.entries(cloned.elements)) {
-      elements[key] = normalizeElement(rawEl) as Spec["elements"][string]
+      elements[key] = normalizeElement(rawEl, horizontalChildren.has(key)) as Spec["elements"][string]
     }
   }
   return {
@@ -176,12 +195,14 @@ export function normalizeSpecForBypane(spec: Spec): Spec {
   }
 }
 
-function normalizePatchForBypane(patch: JsonPatch): JsonPatch {
+function normalizePatchForBypane(patch: JsonPatch, currentSpec?: Spec | null): JsonPatch {
   if ((patch.op === "add" || patch.op === "replace") && typeof patch.path === "string") {
-    if (patch.path.startsWith("/elements/") && isRecord(patch.value) && typeof patch.value.type === "string") {
+    const elMatch = /^\/elements\/([^/]+)$/.exec(patch.path)
+    if (elMatch && isRecord(patch.value) && typeof patch.value.type === "string") {
+      const horizontalChildren = collectHorizontalChildren(currentSpec?.elements)
       return {
         ...patch,
-        value: normalizeElement(patch.value),
+        value: normalizeElement(patch.value, horizontalChildren.has(elMatch[1]!)),
       }
     }
     if (/^\/elements\/[^/]+\/watch$/.test(patch.path)) {
@@ -532,7 +553,7 @@ export class UiSessionManager {
             for (const patch of update.patches) {
               entry.session.dispatch({
                 type: "stream.patch",
-                patch: normalizePatchForBypane(patch),
+                patch: normalizePatchForBypane(patch, entry.session.spec),
               })
             }
           }
