@@ -599,12 +599,16 @@ export class UiSessionManager {
         if (bindingHasHumanAction(binding as ActionBinding | ActionBinding[])) return true
       }
     }
-    // Also check repeated element IDs (e.g. "item-btn:0" or "item-btn#0")
-    const baseKey = ref.split(/[:#]/, 1)[0]
-    if (baseKey && baseKey !== ref) {
-      const baseEl = spec.elements[baseKey]
-      if (baseEl && isRecord(baseEl.on)) {
-        for (const binding of Object.values(baseEl.on)) {
+    // Also check repeated element IDs (e.g. "item-btn-0", "item-btn:0", "item-btn#0", "item-btn/field")
+    for (const [key, el] of Object.entries(spec.elements)) {
+      if (!el || !isRecord(el.on)) continue
+      if (
+        ref.startsWith(`${key}-`) ||
+        ref.startsWith(`${key}:`) ||
+        ref.startsWith(`${key}#`) ||
+        ref.startsWith(`${key}/`)
+      ) {
+        for (const binding of Object.values(el.on)) {
           if (bindingHasHumanAction(binding as ActionBinding | ActionBinding[])) return true
         }
       }
