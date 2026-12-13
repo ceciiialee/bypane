@@ -53,32 +53,48 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`
 }
 
-export function detectRexIdentity(): RexIdentity | null {
-  if (!process.env.REX_BLOCK && !process.env.REX_SERVER) {
-    return null
-  }
-  if (cachedRex !== undefined) return cachedRex
+function runRexWhoami(env: NodeJS.ProcessEnv): { session_id?: string; window_id?: string; block_id?: string } | null {
   try {
     const out = execFileSync("rex", ["whoami", "--json"], {
       encoding: "utf8",
       timeout: 1500,
       stdio: ["ignore", "pipe", "ignore"],
+      env,
     })
-    const parsed = JSON.parse(out) as {
+    return JSON.parse(out) as {
       session_id?: string
       window_id?: string
       block_id?: string
     }
+  } catch {
+    return null
+  }
+}
+
+export function detectRexIdentity(): RexIdentity | null {
+  if (!process.env.REX_BLOCK && !process.env.REX_SERVER) {
+    return null
+  }
+  if (cachedRex !== undefined) return cachedRex
+  let parsed = runRexWhoami(process.env)
+  if ((!parsed || !parsed.window_id) && process.env.REX_BLOCK) {
+    const fallbackEnv = { ...process.env }
+    delete fallbackEnv.REX_BLOCK
+    const fallbackParsed = runRexWhoami(fallbackEnv)
+    if (fallbackParsed) {
+      parsed = fallbackParsed
+    }
+  }
+  if (parsed) {
     cachedRex = {
       sessionId: parsed.session_id,
       windowId: parsed.window_id,
       blockId: parsed.block_id ?? process.env.REX_BLOCK,
     }
     return cachedRex
-  } catch {
-    cachedRex = process.env.REX_BLOCK ? { blockId: process.env.REX_BLOCK } : null
-    return cachedRex
   }
+  cachedRex = process.env.REX_BLOCK ? { blockId: process.env.REX_BLOCK } : null
+  return cachedRex
 }
 
 export function detectTmuxWindow(): { windowId: string; paneId: string } | null {
@@ -499,26 +515,38 @@ export function autoDockPane(
   }
 
   if (process.env.REX_BLOCK || process.env.REX_SERVER) {
-    try {
-      const rexArgs = [
-        "split",
-        `--split=${cfg.splitDirection}`,
-        `--ratio=${cfg.splitRatio}`,
-        "--focus=false",
-        "--label=bypane",
-        "--shell=none",
-      ]
-      if (process.env.REX_BLOCK) {
-        rexArgs.push("-b", process.env.REX_BLOCK)
-      }
+    const baseRexArgs = [
+      "split",
+      `--split=${cfg.splitDirection}`,
+      `--ratio=${cfg.splitRatio}`,
+      "--focus=false",
+      "--label=bypane",
+      "--shell=none",
+    ]
+    const runSplit = (blockId: string | undefined, env: NodeJS.ProcessEnv): void => {
+      const rexArgs = blockId ? [...baseRexArgs, "-b", blockId] : [...baseRexArgs]
       rexArgs.push("--", launch.cmd, ...launch.args)
       execFileSync("rex", rexArgs, {
         encoding: "utf8",
         timeout: 4000,
         stdio: ["ignore", "pipe", "pipe"],
+        env,
       })
+    }
+    try {
+      runSplit(process.env.REX_BLOCK, process.env)
       return { ok: true, via: "rex" }
     } catch (err) {
+      if (process.env.REX_BLOCK) {
+        try {
+          const fallbackEnv = { ...process.env }
+          delete fallbackEnv.REX_BLOCK
+          runSplit(undefined, fallbackEnv)
+          return { ok: true, via: "rex" }
+        } catch (fallbackErr) {
+          return { ok: false, error: `rex split failed: ${(fallbackErr as Error).message}` }
+        }
+      }
       return { ok: false, error: `rex split failed: ${(err as Error).message}` }
     }
   }
