@@ -253,14 +253,30 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
         exposureCard: {
           type: "Stack",
           props: { direction: "vertical", border: "rounded", title: "Blast Radius" },
-          children: ["exposureMeter"],
+          children: ["exposureValue", "exposureTier"],
         },
-        exposureMeter: {
-          type: "Meter",
+        exposureValue: {
+          type: "Text",
           props: {
-            label: "Canary exposure",
-            value: 0.2,
-            tone: "success",
+            content: { $template: "${/canaryPct}% of prod" },
+            tone: {
+              $cond: { $state: "/canaryPct", gt: 30 },
+              $then: "destructive",
+              $else: "success",
+            },
+            bold: true,
+          },
+          children: [],
+        },
+        exposureTier: {
+          type: "Text",
+          props: {
+            content: {
+              $cond: { $state: "/canaryPct", gt: 30 },
+              $then: "elevated exposure",
+              $else: "safe canary window",
+            },
+            tone: "muted",
           },
           children: [],
         },
