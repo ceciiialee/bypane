@@ -1,6 +1,7 @@
 import {
   center,
   CheckboxGroup,
+  type Color,
   createCanvas,
   createChart,
   createFilter,
@@ -69,21 +70,10 @@ import type {
 } from "./types.ts"
 import { drawUiSurface, uiFooterHints, UiSessionManager } from "./ui-surface.ts"
 
-const SERIES_COLORS = ["#7aa2ff", "#5fd787", "#f5a623", "#ff7a90", "#bb9af7", "#7dcfff"] as const
+const SERIES_COLORS: readonly Color[] = [6, 2, 3, 1, 5, 4]
 
 export const bypaneTheme: Theme = {
   ...defaultTheme,
-  primary: { fg: "#7aa2ff", bold: true },
-  success: { fg: "#5fd787", bold: true },
-  destructive: { fg: "#ff7a90", bold: true },
-  muted: { fg: "#8b93a6" },
-  heading: { fg: "#e6edf7", bold: true },
-  border: { fg: "#465066" },
-  code: { fg: "#7dcfff" },
-  link: { fg: "#7aa2ff", underline: true },
-  match: { fg: "#10141c", bg: "#f5a623", bold: true },
-  selected: { fg: "#5fd787", bold: true },
-  highlight: { fg: "#0e131d", bg: "#7aa2ff", bold: true },
 }
 
 export interface BypaneUiHooks {
@@ -714,17 +704,17 @@ export function createBypaneUi(
                 const isHi = hiStart > 0 && lineNum >= hiStart && lineNum <= hiEnd
                 const y = vp.rect.y + row
                 if (isHi) {
-                  paint(frame, { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }, { bg: "#1c2840" })
+                  paint(frame, { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }, { inverse: true })
                 }
                 const numStr = `${String(lineNum).padStart(gutterW - 2, " ")} ${isHi ? "▎" : "│"}`
-                text(frame, vp.rect.x, y, numStr, isHi ? frame.theme.primary : frame.theme.muted, vp.rect)
+                text(frame, vp.rect.x, y, numStr, isHi ? { ...frame.theme.primary, inverse: true } : frame.theme.muted, vp.rect)
                 const lineText = rawLines[offset + row] ?? ""
                 text(
                   frame,
                   vp.rect.x + gutterW + 1,
                   y,
                   lineText,
-                  isHi ? { fg: "#e6edf7", bg: "#1c2840" } : 0,
+                  isHi ? { inverse: true } : 0,
                   vp.rect,
                 )
               }
@@ -912,7 +902,7 @@ export function createBypaneUi(
         const last = valid.length ? valid[valid.length - 1]! : 0
         const unit = surface.unit ? ` ${surface.unit}` : ""
         const y = legendArea.y + i
-        const x1 = text(frame, legendArea.x + 1, y, `● ${s.name}`, { fg: color as `#${string}`, bold: true }, legendArea)
+        const x1 = text(frame, legendArea.x + 1, y, `● ${s.name}`, { fg: color as Color, bold: true }, legendArea)
         const stats = `  last ${last.toFixed(2)}${unit}  ·  min ${min.toFixed(2)}  ·  max ${max.toFixed(2)}  (${valid.length} pts)`
         text(frame, x1, y, truncate(stats, Math.max(0, legendArea.x + legendArea.columns - x1)), frame.theme.muted, legendArea)
       }
@@ -924,7 +914,7 @@ export function createBypaneUi(
       chart.draw(frame, inset(chartArea, [0, 1]), {
         series: surface.series.map((s, i) => ({
           values: s.values,
-          style: { fg: (s.color || SERIES_COLORS[i % SERIES_COLORS.length]!) as `#${string}` },
+          style: { fg: (s.color || SERIES_COLORS[i % SERIES_COLORS.length]!) as Color },
         })),
         min: surface.min,
         max: surface.max,
@@ -934,7 +924,7 @@ export function createBypaneUi(
 
     if (sparkRow && sparkRow.rows >= 1 && surface.series[0]) {
       drawSparkline(frame, inset(sparkRow, [0, 1]), surface.series[0].values, {
-        style: { fg: (surface.series[0].color || SERIES_COLORS[0]) as `#${string}` },
+        style: { fg: (surface.series[0].color || SERIES_COLORS[0]) as Color },
       })
     }
 
@@ -1044,10 +1034,12 @@ export function createBypaneUi(
           : "× CANCELLED"
     const badgeStyle: StyleInput =
       surface.answer.status === "pending"
-        ? { fg: surface.callerLost ? "#98a4bc" : "#f5a623", bold: true }
+        ? surface.callerLost
+          ? { ...frame.theme.muted, bold: true }
+          : { fg: 3, bold: true }
         : surface.answer.status === "submitted"
           ? isSavedLocally
-            ? { fg: "#f5a623", bold: true }
+            ? { fg: 3, bold: true }
             : frame.theme.success
           : frame.theme.destructive
 
@@ -1197,10 +1189,10 @@ export function createBypaneUi(
       if (sub.status === "pending") {
         if (surface.callerLost) {
           const label = surface.callerLostReason === "timeout" ? "○ CALLER TIMED OUT" : "○ CALLER DISCONNECTED"
-          const x1 = text(frame, statusRow.x + 1, statusRow.y, label, { fg: "#f5a623", bold: true }, statusRow)
+          const x1 = text(frame, statusRow.x + 1, statusRow.y, label, { fg: 3, bold: true }, statusRow)
           text(frame, x1 + 2, statusRow.y, "Submit saves locally ('s' send, 'y' copy)", frame.theme.muted, statusRow)
         } else {
-          text(frame, statusRow.x + 1, statusRow.y, "● ACTION REQUIRED", { fg: "#f5a623", bold: true }, statusRow)
+          text(frame, statusRow.x + 1, statusRow.y, "● ACTION REQUIRED", { fg: 3, bold: true }, statusRow)
           text(
             frame,
             statusRow.x + 20,
@@ -1218,7 +1210,7 @@ export function createBypaneUi(
           statusRow.x + 1,
           statusRow.y,
           badge,
-          savedLocally ? { fg: "#f5a623", bold: true } : frame.theme.success,
+          savedLocally ? { fg: 3, bold: true } : frame.theme.success,
           statusRow,
         )
         text(
@@ -1900,7 +1892,9 @@ export function createBypaneUi(
     if (
       !step.ref &&
       ((active?.kind === "ask" && active.answer.status === "pending") ||
-        (active?.kind === "ui" && active.submission.status === "pending"))
+        (active?.kind === "ui" &&
+          (active.submission.status === "pending" ||
+            Boolean(lastFrame?.focused && uiSessions.isHumanOnlyRef(active.id, lastFrame.focused)))))
     ) {
       return false
     }

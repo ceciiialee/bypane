@@ -113,10 +113,12 @@ function defaultCustomSize(type: string, props: Record<string, unknown>): number
 
 function stripHumanActions(binding: unknown): unknown {
   if (Array.isArray(binding)) {
-    const filtered = binding.filter((b) => !(isRecord(b) && (b.action === "submit" || b.action === "exit")))
+    const filtered = binding.filter(
+      (b) => !(isRecord(b) && (b.action === "submit" || b.action === "exit" || b.action === "send")),
+    )
     return filtered.length > 0 ? filtered : undefined
   }
-  if (isRecord(binding) && (binding.action === "submit" || binding.action === "exit")) {
+  if (isRecord(binding) && (binding.action === "submit" || binding.action === "exit" || binding.action === "send")) {
     return undefined
   }
   return binding
@@ -197,6 +199,23 @@ export function normalizeSpecForBypane(spec: Spec): Spec {
 
 function normalizePatchForBypane(patch: JsonPatch, currentSpec?: Spec | null): JsonPatch {
   if ((patch.op === "add" || patch.op === "replace") && typeof patch.path === "string") {
+    if (patch.path === "" && isRecord(patch.value) && typeof patch.value.root === "string" && isRecord(patch.value.elements)) {
+      return {
+        ...patch,
+        value: normalizeSpecForBypane(patch.value as unknown as Spec),
+      }
+    }
+    if (patch.path === "/elements" && isRecord(patch.value)) {
+      const horizontalChildren = collectHorizontalChildren(patch.value)
+      const elements: Record<string, unknown> = {}
+      for (const [key, rawEl] of Object.entries(patch.value)) {
+        elements[key] = normalizeElement(rawEl, horizontalChildren.has(key))
+      }
+      return {
+        ...patch,
+        value: elements,
+      }
+    }
     const elMatch = /^\/elements\/([^/]+)$/.exec(patch.path)
     if (elMatch && isRecord(patch.value) && typeof patch.value.type === "string") {
       const horizontalChildren = collectHorizontalChildren(currentSpec?.elements)
@@ -387,7 +406,7 @@ interface ManagedSession {
 function bindingHasHumanAction(binding: ActionBinding | ActionBinding[] | undefined): boolean {
   if (!binding) return false
   const list = Array.isArray(binding) ? binding : [binding]
-  return list.some((b) => b && (b.action === "submit" || b.action === "exit"))
+  return list.some((b) => b && (b.action === "submit" || b.action === "exit" || b.action === "send"))
 }
 
 function isDialogOpen(session: TuiSession, props: Record<string, unknown>): boolean {
@@ -449,6 +468,7 @@ export class UiSessionManager {
           }
         },
         send: (params, ctx) => {
+          if (this.syncing) return
           const latest = this.store.get(surface.id)
           if (!latest || latest.kind !== "ui") return
           const action = typeof params.action === "string" && params.action.trim() ? params.action.trim() : "send"
@@ -500,6 +520,8 @@ export class UiSessionManager {
           if (!hadWaiter && !latest.callerLost) {
             this.hooks.onUiSubmit?.(latest)
           }
+          // Rebuild a fresh ready session so the live tab remains interactive instead of freezing.
+          this.replaceManaged(latest)
         }
       }
 
@@ -536,24 +558,55 @@ export class UiSessionManager {
             if (entry.session.status.phase === "closed" || !update.preserveState) {
               surface.spec = update.spec
               if (!update.preserveState) {
-                surface.state = isRecord(update.spec.state) ? cloneJson(update.spec.state) : {}
+                surface.state = {
+                  ...(isRecord(update.spec.state) ? cloneJson(update.spec.state) : {}),
+                  ...(update.stateOverride ? cloneJson(update.stateOverride) : {}),
+                }
+              } else if (update.stateOverride) {
+                surface.state = {
+                  ...cloneState(entry.session.state),
+                  ...cloneJson(update.stateOverride),
+                }
               }
               entry = this.replaceManaged(surface)
             } else {
+              const normalized = normalizeSpecForBypane(update.spec)
+              const mergedState: StateModel = {
+                ...(isRecord(normalized.state) ? cloneJson(normalized.state) : {}),
+                ...cloneState(entry.session.state),
+              }
               entry.session.dispatch({
                 type: "spec.set",
-                spec: normalizeSpecForBypane(update.spec),
+                spec: { ...normalized, state: mergedState },
               })
             }
           } else if (entry.session.status.phase === "closed") {
             entry = this.replaceManaged(surface)
           }
 
+          if (update.stateOverride) {
+            for (const [key, value] of Object.entries(update.stateOverride)) {
+              const path = key.startsWith("/") ? key : `/${key}`
+              entry.session.setValue(path, value)
+            }
+          }
+
           if (update.patches && update.patches.length > 0) {
+            let touchedElements = false
             for (const patch of update.patches) {
+              if (typeof patch.path === "string" && (patch.path === "" || patch.path.startsWith("/elements"))) {
+                touchedElements = true
+              }
               entry.session.dispatch({
                 type: "stream.patch",
                 patch: normalizePatchForBypane(patch, entry.session.spec),
+              })
+            }
+            if (touchedElements && entry.session.spec) {
+              const normalized = normalizeSpecForBypane(entry.session.spec)
+              entry.session.dispatch({
+                type: "spec.set",
+                spec: { ...normalized, state: cloneState(entry.session.state) },
               })
             }
           }
@@ -633,11 +686,14 @@ export class UiSessionManager {
     }
     const spec = session.spec
     if (!spec || !isRecord(spec.elements)) return false
-    const direct = spec.elements[ref]
-    if (direct && isRecord(direct.on)) {
-      for (const binding of Object.values(direct.on)) {
-        if (bindingHasHumanAction(binding as ActionBinding | ActionBinding[])) return true
+    if (Object.hasOwn(spec.elements, ref)) {
+      const direct = spec.elements[ref]
+      if (direct && isRecord(direct.on)) {
+        for (const binding of Object.values(direct.on)) {
+          if (bindingHasHumanAction(binding as ActionBinding | ActionBinding[])) return true
+        }
       }
+      return false
     }
     // Also check repeated element IDs (e.g. "item-btn-0", "item-btn:0", "item-btn#0", "item-btn/field")
     for (const [key, el] of Object.entries(spec.elements)) {
@@ -726,7 +782,7 @@ export function drawUiSurface(
     if (sub.status === "pending") {
       if (surface.callerLost) {
         const label = surface.callerLostReason === "timeout" ? "○ CALLER TIMED OUT" : "○ CALLER DISCONNECTED"
-        const x1 = text(frame, statusArea.x + 1, statusArea.y, label, { fg: "#f5a623", bold: true }, statusArea)
+        const x1 = text(frame, statusArea.x + 1, statusArea.y, label, { fg: 3, bold: true }, statusArea)
         text(
           frame,
           x1 + 2,
@@ -756,7 +812,7 @@ export function drawUiSurface(
           savedLocally ? `${badge} · Caller gone ('s' send, 'y' copy)` : badge,
           statusArea.columns - 2,
         ),
-        savedLocally ? { fg: "#f5a623", bold: true } : frame.theme.success,
+        savedLocally ? { fg: 3, bold: true } : frame.theme.success,
         statusArea,
       )
     } else if (sub.status === "cancelled") {

@@ -96,7 +96,7 @@ Powered by `@json-render/tui`. Pass `{ id?, title?, spec, patches?, statePatch?,
 - **Spec shape:** `{ root: "<id>", state?: { ... }, elements: { "<id>": { type, props, children, on?, visible?, repeat?, watch? } } }`
 - **16 built-in `@json-render/tui` widgets:**
   - Layout & overlays: `Stack { direction?: "vertical"|"horizontal", gap?, padding?, border?, title?, size? }`, `Tabs { items, value? }`, `ScrollArea { lines?, content?, mode?: "plain"|"markdown"|"diff" }`, `Dialog { title?, open?, width?, height? }`
-  - Display: `Text { content, tone?, bold?, wrap? }`, `Markdown { content }`, `Table { columns, rows, value? }`, `Meter { value (0..1), label?, tone? }`, `Sparkline { values, label?, min?, max? }`, `Chart { series: [{ values, tone? }], min?, max? }`, `Canvas { mode?: "blocks"|"braille", shapes }`
+  - Display: `Text { content, tone?, bold?, wrap? }`, `Markdown { content }`, `Table { columns: [{ label, width?, align? }], rows: [{ value, cells }], value? }`, `Meter { value (0..1), label?, tone? }`, `Sparkline { values, label?, min?, max? }`, `Chart { series: [{ values, tone? }], min?, max? }`, `Canvas { mode?: "blocks"|"braille", shapes }`
   - Inputs & actions: `Listbox { items, value? }`, `Input { value?, label?, placeholder? }`, `Textarea { value?, label? }`, `CheckboxGroup { items, value? }`, `Button { label, tone?, disabled? }` (`on.press`)
 - **4 custom `bypane` controls (registered in the same registry, two-way `$bindState` on `value`):**
   - `Slider { value, label, min, max, step?, unit? }`

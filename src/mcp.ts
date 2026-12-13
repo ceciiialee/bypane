@@ -390,6 +390,17 @@ export async function handleMcpToolCall(
 
   let ipcReq: IpcRequest
   if (toolName === "bypane_present") {
+    if (args.kind === "ui") {
+      const hasValidSpec = isObj(args.spec) && typeof args.spec.root === "string" && isObj(args.spec.elements)
+      const hasPatches = Array.isArray(args.patches) && args.patches.length > 0
+      const hasStatePatch = isObj(args.statePatch)
+      if (!hasValidSpec && !hasPatches && !hasStatePatch) {
+        return {
+          text: "bypane_present with kind='ui' requires a valid @json-render/tui `spec` ({ root, elements }), `patches`, or `statePatch`.",
+          isError: true,
+        }
+      }
+    }
     const payload = { ...args, origin } as unknown as PresentInput
     ipcReq = { id: reqId, op: "present", payload }
   } else if (toolName === "bypane_ui") {

@@ -1214,8 +1214,8 @@ test("Markdown and File surfaces support mouse drag fragment highlight, quoted n
   const mdSurf = store.get("doc")
   assert.ok(mdSurf && mdSurf.kind === "markdown")
   assert.equal(mdSurf.selection?.text, "beyond the chat")
-  // Highlighted cell uses highlight background color (#7aa2ff)
-  assert.equal(app.cell(hit.x, hit.y).bg, "#7aa2ff")
+  // Highlighted cell uses inverse highlight from defaultTheme
+  assert.equal(app.cell(hit.x, hit.y).inverse, true)
 
   // 'y' copies only the selected fragment
   app.press("y")
@@ -2133,7 +2133,7 @@ test("Concurrent blocking ask/ui waits tie each submission to its own requestId 
             root: "col",
             elements: {
               col: { type: "Stack", props: { direction: "vertical" }, children: ["lbl", "btn"] },
-              lbl: { type: "Text", props: { text: { $template: "Workers: ${/workers}" } }, children: [] },
+              lbl: { type: "Text", props: { content: { $template: "Workers: ${/workers}" } }, children: [] },
               btn: {
                 type: "Button",
                 props: { label: "Apply" },
@@ -2165,7 +2165,7 @@ test("Concurrent blocking ask/ui waits tie each submission to its own requestId 
             root: "col",
             elements: {
               col: { type: "Stack", props: { direction: "vertical" }, children: ["lbl", "btn"] },
-              lbl: { type: "Text", props: { text: { $template: "Workers: ${/workers}" } }, children: [] },
+              lbl: { type: "Text", props: { content: { $template: "Workers: ${/workers}" } }, children: [] },
               btn: {
                 type: "Button",
                 props: { label: "Apply" },
@@ -2799,4 +2799,158 @@ test("Update checker compares semver, caches for 24h, detects install methods, u
   const narrow = createTestApp({ columns: 44, rows: 16, theme: bypaneTheme, view: ui.view, keys: ui.keys })
   const narrowFooter = narrow.screen()[15] ?? ""
   assert.ok(narrowFooter.includes("↑ 0.6.2"), `Expected compact update badge in narrow footer, got: ${narrowFooter}`)
+})
+
+test("PR #1 audit regressions: prefix refs, preserveState, state-only updates, send/exit lifecycle, and bypane_present validation", async () => {
+  const store = new WorkspaceStore("test-pr1-regressions")
+  const sent: string[] = []
+  const ui = createBypaneUi(store, "/tmp/test-regressions.sock", {
+    onSendFeedback: (_s, summary) => {
+      sent.push(summary)
+      return { ok: true, via: "mock-pane" }
+    },
+  })
+
+  store.present({
+    id: "reg",
+    kind: "ui",
+    title: "Regressions",
+    origin: { mux: "standalone", label: "agent" },
+    spec: {
+      root: "root",
+      state: { count: 10, mode: "a" },
+      elements: {
+        root: {
+          type: "Stack",
+          props: { direction: "vertical", gap: 0 },
+          children: ["btn", "btn-preview", "sendBtn", "exitBtn", "slider"],
+        },
+        slider: {
+          type: "Slider",
+          props: { value: { $bindState: "/count" }, label: "Count", min: 0, max: 100, step: 1 },
+          watch: {
+            "/count": { action: "send", params: { message: "should be stripped" } },
+          },
+          children: [],
+        },
+        btn: {
+          type: "Button",
+          props: { label: "Submit" },
+          on: { press: { action: "submit", params: { action: "save" } } },
+          children: [],
+        },
+        "btn-preview": {
+          type: "Button",
+          props: { label: "Preview" },
+          on: { press: { action: "setState", params: { statePath: "/mode", value: "b" } } },
+          children: [],
+        },
+        sendBtn: {
+          type: "Button",
+          props: { label: "Send" },
+          on: { press: { action: "send", params: { message: "hi" } } },
+          children: [],
+        },
+        exitBtn: {
+          type: "Button",
+          props: { label: "Exit" },
+          on: { press: { action: "exit", params: { result: { ok: true } } } },
+          children: [],
+        },
+      },
+    },
+  })
+
+  const app = createTestApp({ columns: 80, rows: 24, mouse: true, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const agent = createAgent(app, { allow: ui.allowAgentStep })
+
+  // 1. Sibling element "btn-preview" is NOT blocked by prefix "btn", while "btn" and "sendBtn" ARE blocked.
+  const clickPreview = agent.act({ steps: [{ ref: "btn-preview", action: "activate", args: [] }] })
+  assert.equal(clickPreview.ok, true)
+  const surf = store.get("reg")
+  assert.ok(surf && surf.kind === "ui")
+  assert.equal(surf.state.mode, "b")
+
+  const clickSend = agent.act({ steps: [{ ref: "sendBtn", action: "activate", args: [] }] })
+  assert.equal(clickSend.ok, false)
+  assert.equal(sent.length, 0)
+
+  // 2. Focus on human-only "btn" followed by untargeted Enter is also blocked on idle UI surface.
+  const focusSubmit = agent.act({ steps: [{ ref: "btn", action: "focus", args: [] }] })
+  assert.equal(focusSubmit.ok, true)
+  const untargetedEnter = agent.act({ steps: [{ ref: "", action: "press", args: ["enter"] }] })
+  assert.equal(untargetedEnter.ok, false)
+
+  // 3. preserveState: true keeps unedited count=10 even if new spec has state: { count: 1 }
+  store.present({
+    id: "reg",
+    kind: "ui",
+    preserveState: true,
+    spec: {
+      root: "root",
+      state: { count: 1, mode: "a" },
+      elements: surf.spec.elements,
+    },
+  })
+  app.frame.redraw()
+  app.settle()
+  assert.equal(store.get("reg")?.kind === "ui" && (store.get("reg") as any).state.count, 10)
+
+  // 4. Human edits count (10 -> 11, marking /count dirty); explicit input.state override still applies!
+  for (let i = 0; i < 10; i++) {
+    if (app.focused() === "slider" || app.focused().startsWith("slider/")) break
+    app.press("tab")
+  }
+  app.press("right")
+  assert.equal((store.get("reg") as any).state.count, 11)
+  // watch send was stripped so sent is still 0
+  assert.equal(sent.length, 0)
+
+  store.present({
+    id: "reg",
+    kind: "ui",
+    preserveState: true,
+    state: { count: 99 },
+    spec: {
+      root: "root",
+      state: { count: 1 },
+      elements: surf.spec.elements,
+    },
+  })
+  app.frame.redraw()
+  app.settle()
+  assert.equal((store.get("reg") as any).state.count, 99)
+
+  // 5. state-only update reaches TuiSession
+  store.present({
+    id: "reg",
+    kind: "ui",
+    state: { count: 42 },
+  })
+  app.frame.redraw()
+  app.settle()
+  assert.equal((store.get("reg") as any).state.count, 42)
+
+  // 6. Triggering exit rebuilds a responsive session instead of freezing the tab
+  for (let i = 0; i < 20; i++) {
+    if (app.focused() === "exitBtn" || app.focused().startsWith("exitBtn/")) break
+    app.press("tab")
+  }
+  assert.ok(app.focused() === "exitBtn" || app.focused().startsWith("exitBtn/"))
+  app.press("enter")
+  app.settle()
+  assert.equal((store.get("reg") as any).submission.status, "submitted")
+  // Tab still responds to btn-preview after exit!
+  const afterExit = agent.act({ steps: [{ ref: "btn-preview", action: "activate", args: [] }] })
+  assert.equal(afterExit.ok, true)
+
+  // 7. bypane_present with kind="ui" rejects legacy root node trees
+  const badPresent = await handleMcpToolCall(
+    "bypane-reg-test",
+    "bypane_present",
+    { kind: "ui", title: "Legacy", root: { type: "col", children: [] } },
+    false,
+  )
+  assert.equal(badPresent.isError, true)
+  ui.dispose()
 })

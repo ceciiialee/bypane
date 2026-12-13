@@ -49,17 +49,6 @@ if (typeof module.registerHooks === "function") {
 
 const workerTheme: Theme = {
   ...defaultTheme,
-  primary: { fg: "#7aa2ff", bold: true },
-  success: { fg: "#5fd787", bold: true },
-  destructive: { fg: "#ff7a90", bold: true },
-  muted: { fg: "#8b93a6" },
-  heading: { fg: "#e6edf7", bold: true },
-  border: { fg: "#465066" },
-  code: { fg: "#7dcfff" },
-  link: { fg: "#7aa2ff", underline: true },
-  match: { fg: "#10141c", bg: "#f5a623", bold: true },
-  selected: { fg: "#5fd787", bold: true },
-  highlight: { fg: "#0e131d", bg: "#7aa2ff", bold: true },
 }
 
 function send(msg: WorkerToHostMsg): void {

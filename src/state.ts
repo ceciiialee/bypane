@@ -1459,12 +1459,14 @@ export class WorkspaceStore {
     const pendingUpdates: UiPendingUpdate[] = prev ? [...prev.pendingUpdates] : []
     const hasPatches = Boolean(input.patches && input.patches.length > 0)
     const hasStatePatch = Boolean(input.statePatch && Object.keys(input.statePatch).length > 0)
+    const hasStateOverride = Boolean(input.state && Object.keys(input.state).length > 0)
     if (prev) {
-      if (incomingSpec || hasPatches || hasStatePatch) {
+      if (incomingSpec || hasPatches || hasStatePatch || hasStateOverride) {
         pendingUpdates.push({
-          spec: incomingSpec,
+          spec: input.spec,
           patches: hasPatches ? input.patches : undefined,
-          statePatch: hasStatePatch ? input.statePatch : undefined,
+          statePatch: hasStatePatch ? input.statePatch : hasStateOverride && !incomingSpec ? input.state : undefined,
+          stateOverride: incomingSpec && hasStateOverride ? input.state : undefined,
           preserveState: preserve,
         })
       }

@@ -1274,7 +1274,13 @@ async function main(): Promise<void> {
       typeof input.elements === "object" &&
       !Array.isArray(input.elements)
     const rawSpec = isBareSpec
-      ? input
+      ? {
+          root: input.root,
+          elements: input.elements,
+          ...(input.state && typeof input.state === "object" && !Array.isArray(input.state)
+            ? { state: input.state }
+            : {}),
+        }
       : input.spec && typeof input.spec === "object" && !Array.isArray(input.spec)
         ? (input.spec as Record<string, unknown>)
         : undefined

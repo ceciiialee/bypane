@@ -180,6 +180,7 @@ export interface UiPendingUpdate {
   spec?: Spec
   patches?: JsonPatch[]
   statePatch?: Record<string, unknown>
+  stateOverride?: Record<string, unknown>
   preserveState: boolean
 }
 

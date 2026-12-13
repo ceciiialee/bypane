@@ -187,8 +187,8 @@ export const Slider = definePrimitive({
             rows: 1,
           }
           drawMeter(frame, barRect, ratio, {
-            style: focused ? { fg: "#7aa2ff", bold: true } : { fg: "#5fd787" },
-            track: { fg: "#2d364a" },
+            style: focused ? frame.theme.primary : frame.theme.success,
+            track: frame.theme.muted,
           })
           const thumbX = barRect.x + Math.round(ratio * Math.max(0, barRect.columns - 1))
           text(
@@ -196,7 +196,7 @@ export const Slider = definePrimitive({
             thumbX,
             barRect.y,
             focused ? "◆" : "●",
-            focused ? { fg: "#e6edf7", bold: true } : { fg: "#7aa2ff" },
+            focused ? { bold: true } : frame.theme.primary,
             barRect,
           )
         } else {
@@ -213,8 +213,8 @@ export const Slider = definePrimitive({
           const barW = Math.max(6, rect.columns - labelW - valW - 3)
           const barRect: Rect = { x: barX, y: rect.y, columns: barW, rows: 1 }
           drawMeter(frame, barRect, ratio, {
-            style: focused ? { fg: "#7aa2ff", bold: true } : { fg: "#5fd787" },
-            track: { fg: "#2d364a" },
+            style: focused ? frame.theme.primary : frame.theme.success,
+            track: frame.theme.muted,
           })
           const thumbX = barRect.x + Math.round(ratio * Math.max(0, barRect.columns - 1))
           text(
@@ -222,7 +222,7 @@ export const Slider = definePrimitive({
             thumbX,
             barRect.y,
             focused ? "◆" : "●",
-            focused ? { fg: "#e6edf7", bold: true } : { fg: "#7aa2ff" },
+            focused ? { bold: true } : frame.theme.primary,
             barRect,
           )
           text(frame, rect.x + rect.columns - valW, rect.y, valStr, valStyle, rect)
@@ -313,7 +313,7 @@ export const Toggle = definePrimitive({
         let x = text(frame, rect.x, rect.y, prefix, focused ? frame.theme.primary : frame.theme.muted, rect)
         const pillStyle: StyleInput = focused
           ? on
-            ? { fg: "#0e131d", bg: "#5fd787", bold: true }
+            ? { fg: 2, inverse: true, bold: true }
             : frame.theme.highlight
           : on
             ? frame.theme.success
@@ -467,8 +467,8 @@ export const Segmented = definePrimitive({
           const style: StyleInput = isSelected
             ? focused
               ? frame.theme.highlight
-              : { fg: "#e6edf7", bg: "#273552", bold: true }
-            : { fg: "#8b93a6", bg: "#171c26" }
+              : { bold: true, underline: true }
+            : frame.theme.muted
           x = text(frame, x, y, label, style, rect) + 1
           if (x >= rect.x + rect.columns) break
         }
@@ -516,18 +516,22 @@ function statusGlyph(status: TimelineItemStatus | undefined): string {
   }
 }
 
+function withInverse(style: StyleInput, inv: boolean): StyleInput {
+  return inv ? { ...style, inverse: true } : style
+}
+
 function statusStyle(status: TimelineItemStatus | undefined): StyleInput {
   switch (status) {
     case "done":
-      return { fg: "#5fd787", bold: true }
+      return { fg: 2, bold: true }
     case "active":
-      return { fg: "#7aa2ff", bold: true }
+      return { fg: 6, bold: true }
     case "warn":
-      return { fg: "#f5a623", bold: true }
+      return { fg: 3, bold: true }
     case "error":
-      return { fg: "#ff7a90", bold: true }
+      return { fg: 1, bold: true }
     default:
-      return { fg: "#8b93a6" }
+      return { dim: true }
   }
 }
 
@@ -646,23 +650,24 @@ export const Timeline = definePrimitive({
             const it = list[i]!
             const y = rect.y + i
             const isSel = it.id === activeId
-            if (isSel) {
-              paint(frame, { x: rect.x, y, columns: rect.columns, rows: 1 }, { bg: focused ? "#1e2c48" : "#171f30" })
+            const inv = isSel && focused
+            if (inv) {
+              paint(frame, { x: rect.x, y, columns: rect.columns, rows: 1 }, { inverse: true })
             }
             const glyph = statusGlyph(it.status)
             const sStyle = statusStyle(it.status)
-            text(frame, rect.x, y, isSel ? "▸" : " ", focused ? frame.theme.primary : frame.theme.muted, rect)
-            text(frame, rect.x + 1, y, glyph, sStyle, rect)
+            text(frame, rect.x, y, isSel ? "▸" : " ", withInverse(focused ? frame.theme.primary : frame.theme.muted, inv), rect)
+            text(frame, rect.x + 1, y, glyph, withInverse(sStyle, inv), rect)
             text(
               frame,
               rect.x + 3,
               y,
               truncate(it.label, Math.max(4, labelW - 3)),
-              isSel ? { fg: "#e6edf7", bold: true, bg: focused ? "#1e2c48" : "#171f30" } : frame.theme.heading,
+              isSel ? (focused ? { inverse: true, bold: true } : { bold: true }) : frame.theme.heading,
               rect,
             )
 
-            text(frame, barX, y, "┄".repeat(barW), { fg: "#2a3242" }, rect)
+            text(frame, barX, y, "┄".repeat(barW), withInverse(frame.theme.muted, inv), rect)
 
             const s0 = clamp(((it.start ?? i) - minV) / span, 0, 1)
             const s1 = clamp(((it.end ?? (it.start ?? i) + 1) - minV) / span, s0, 1)
@@ -670,7 +675,7 @@ export const Timeline = definePrimitive({
             const px1 = Math.max(px0 + 1, Math.ceil(s1 * barW))
             const segLen = Math.max(1, Math.min(barW - px0, px1 - px0))
             const fillChar = isSel ? "█" : it.status === "pending" ? "▒" : "▓"
-            text(frame, barX + px0, y, fillChar.repeat(segLen), sStyle, rect)
+            text(frame, barX + px0, y, fillChar.repeat(segLen), withInverse(sStyle, inv), rect)
 
             const durVal = (it.end ?? (it.start ?? i) + 1) - (it.start ?? i)
             const metaText = it.meta ?? formatNum(durVal, props.unit)
@@ -680,7 +685,7 @@ export const Timeline = definePrimitive({
               rect.x + rect.columns - Math.min(mw, metaW),
               y,
               truncate(metaText, metaW),
-              isSel ? frame.theme.code : frame.theme.muted,
+              withInverse(isSel ? frame.theme.code : frame.theme.muted, inv),
               rect,
             )
           }
@@ -707,13 +712,14 @@ export const Timeline = definePrimitive({
         for (let i = 0; i < list.length && y < rect.y + rect.rows; i++) {
           const it = list[i]!
           const isSel = it.id === activeId
-          if (isSel) {
-            paint(frame, { x: rect.x, y, columns: rect.columns, rows: 1 }, { bg: focused ? "#1e2c48" : "#171f30" })
+          const inv = isSel && focused
+          if (inv) {
+            paint(frame, { x: rect.x, y, columns: rect.columns, rows: 1 }, { inverse: true })
           }
           const glyph = statusGlyph(it.status)
           const sStyle = statusStyle(it.status)
-          text(frame, rect.x, y, isSel ? "▸" : " ", focused ? frame.theme.primary : frame.theme.muted, rect)
-          text(frame, rect.x + 2, y, glyph, sStyle, rect)
+          text(frame, rect.x, y, isSel ? "▸" : " ", withInverse(focused ? frame.theme.primary : frame.theme.muted, inv), rect)
+          text(frame, rect.x + 2, y, glyph, withInverse(sStyle, inv), rect)
           const metaStr = it.meta ?? ""
           const metaW = metaStr ? widthOf(metaStr) + 2 : 0
           text(
@@ -721,11 +727,11 @@ export const Timeline = definePrimitive({
             rect.x + 4,
             y,
             truncate(it.label, Math.max(6, rect.columns - 5 - metaW)),
-            isSel ? { fg: "#e6edf7", bold: true, bg: focused ? "#1e2c48" : "#171f30" } : frame.theme.heading,
+            isSel ? (focused ? { inverse: true, bold: true } : { bold: true }) : frame.theme.heading,
             rect,
           )
           if (metaStr) {
-            text(frame, rect.x + rect.columns - widthOf(metaStr), y, metaStr, frame.theme.muted, rect)
+            text(frame, rect.x + rect.columns - widthOf(metaStr), y, metaStr, withInverse(frame.theme.muted, inv), rect)
           }
           y++
           if (spaced && i < list.length - 1 && y < rect.y + rect.rows) {
@@ -807,17 +813,17 @@ export const Button = definePrimitive({
         } else if (focused) {
           style =
             variant === "danger"
-              ? { fg: "#0e131d", bg: "#ff7a90", bold: true }
+              ? { fg: 1, inverse: true, bold: true }
               : variant === "primary"
-                ? { fg: "#0e131d", bg: "#5fd787", bold: true }
+                ? { fg: 2, inverse: true, bold: true }
                 : frame.theme.highlight
         } else {
           style =
             variant === "primary"
-              ? { fg: "#7aa2ff", bg: "#1d2a44", bold: true }
+              ? frame.theme.primary
               : variant === "danger"
-                ? { fg: "#ff7a90", bg: "#321a22", bold: true }
-                : { fg: "#e6edf7", bg: "#222938" }
+                ? frame.theme.destructive
+                : { bold: true }
         }
         const prefix = focused ? "▸ " : "  "
         const x = text(frame, rect.x, rect.y, prefix, focused ? frame.theme.primary : frame.theme.muted, rect)
