@@ -111,6 +111,29 @@ function defaultCustomSize(type: string, props: Record<string, unknown>): number
   }
 }
 
+function stripHumanActions(binding: unknown): unknown {
+  if (Array.isArray(binding)) {
+    const filtered = binding.filter((b) => !(isRecord(b) && (b.action === "submit" || b.action === "exit")))
+    return filtered.length > 0 ? filtered : undefined
+  }
+  if (isRecord(binding) && (binding.action === "submit" || binding.action === "exit")) {
+    return undefined
+  }
+  return binding
+}
+
+function sanitizeWatch(watch: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(watch)) return undefined
+  const out: Record<string, unknown> = {}
+  for (const [path, binding] of Object.entries(watch)) {
+    const cleaned = stripHumanActions(binding)
+    if (cleaned !== undefined) {
+      out[path] = cleaned
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function normalizeElement(el: unknown): unknown {
   if (!isRecord(el) || typeof el.type !== "string") return el
   const props = isRecord(el.props) ? { ...el.props } : {}
@@ -118,11 +141,20 @@ function normalizeElement(el: unknown): unknown {
   if (autoSize !== undefined) {
     props.size = autoSize
   }
-  return {
+  const normalized: Record<string, unknown> = {
     ...el,
     props,
     children: Array.isArray(el.children) ? el.children : [],
   }
+  if ("watch" in normalized) {
+    const cleanedWatch = sanitizeWatch(normalized.watch)
+    if (cleanedWatch) {
+      normalized.watch = cleanedWatch
+    } else {
+      delete normalized.watch
+    }
+  }
+  return normalized
 }
 
 /**
@@ -145,16 +177,25 @@ export function normalizeSpecForBypane(spec: Spec): Spec {
 }
 
 function normalizePatchForBypane(patch: JsonPatch): JsonPatch {
-  if (
-    (patch.op === "add" || patch.op === "replace") &&
-    typeof patch.path === "string" &&
-    patch.path.startsWith("/elements/") &&
-    isRecord(patch.value) &&
-    typeof patch.value.type === "string"
-  ) {
-    return {
-      ...patch,
-      value: normalizeElement(patch.value),
+  if ((patch.op === "add" || patch.op === "replace") && typeof patch.path === "string") {
+    if (patch.path.startsWith("/elements/") && isRecord(patch.value) && typeof patch.value.type === "string") {
+      return {
+        ...patch,
+        value: normalizeElement(patch.value),
+      }
+    }
+    if (/^\/elements\/[^/]+\/watch$/.test(patch.path)) {
+      return {
+        ...patch,
+        value: sanitizeWatch(patch.value) ?? {},
+      }
+    }
+    if (/^\/elements\/[^/]+\/watch\/.+/.test(patch.path)) {
+      const cleaned = stripHumanActions(patch.value)
+      return {
+        ...patch,
+        value: cleaned ?? [],
+      }
     }
   }
   return patch
@@ -367,6 +408,7 @@ export class UiSessionManager {
       state: initialState,
       actions: {
         submit: (params, ctx) => {
+          if (this.syncing) return
           const latest = this.store.get(surface.id)
           if (!latest || latest.kind !== "ui") return
           const action =
@@ -424,10 +466,12 @@ export class UiSessionManager {
 
       if (session.status.phase === "closed" && !entry.closedHandled) {
         entry.closedHandled = true
-        const hadWaiter = this.store.hasUiWaiter(latest.id)
-        this.store.submitUi(latest.id, "exit", session.status.result)
-        if (!hadWaiter && !latest.callerLost) {
-          this.hooks.onUiSubmit?.(latest)
+        if (!this.syncing) {
+          const hadWaiter = this.store.hasUiWaiter(latest.id)
+          this.store.submitUi(latest.id, "exit", session.status.result)
+          if (!hadWaiter && !latest.callerLost) {
+            this.hooks.onUiSubmit?.(latest)
+          }
         }
       }
 
