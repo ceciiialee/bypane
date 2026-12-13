@@ -327,15 +327,19 @@ export const bypaneComponentRegistry: ComponentRegistry = {
   Timeline: renderBypaneTimeline,
 }
 
+let nextUiFrameSerial = 1_000_000
+
 /**
- * Creates a lightweight Frame proxy that overrides `rect` to `subRect` so
- * `@json-render/tui`'s `renderSession(frame, session, components)` draws
- * strictly inside bypane's tab body without overwriting header/notes/footer.
+ * Creates a lightweight Frame proxy that overrides `rect` to `subRect` and
+ * `serial` to a per-surface ID so `@json-render/tui`'s `renderSession` draws
+ * strictly inside bypane's tab body and isolates uncontrolled widget state
+ * across UI tabs.
  */
-function createSubRectFrame(frame: Frame, subRect: Rect): Frame {
+function createSubRectFrame(frame: Frame, subRect: Rect, serial?: number): Frame {
   return new Proxy(frame, {
     get(target, prop, receiver) {
       if (prop === "rect") return subRect
+      if (prop === "serial" && serial !== undefined) return serial
       const value = Reflect.get(target, prop, receiver)
       return typeof value === "function" ? value.bind(target) : value
     },
@@ -356,6 +360,7 @@ interface ManagedSession {
   unsubscribe: () => void
   closedHandled: boolean
   renderedOpenModal?: boolean
+  frameSerial: number
 }
 
 function bindingHasHumanAction(binding: ActionBinding | ActionBinding[] | undefined): boolean {
@@ -455,6 +460,7 @@ export class UiSessionManager {
       session,
       unsubscribe: () => {},
       closedHandled: false,
+      frameSerial: nextUiFrameSerial++,
     }
 
     entry.unsubscribe = session.subscribe(() => {
@@ -567,6 +573,10 @@ export class UiSessionManager {
 
   getSession(surfaceId: string): TuiSession | undefined {
     return this.sessions.get(surfaceId)?.session
+  }
+
+  getFrameSerial(surfaceId: string): number | undefined {
+    return this.sessions.get(surfaceId)?.frameSerial
   }
 
   recordRenderedModal(surfaceId: string, open: boolean): void {
@@ -742,7 +752,7 @@ export function drawUiSurface(
 
   if (mainArea && mainArea.rows > 0 && mainArea.columns > 0) {
     const padded = mainArea.columns >= 6 && mainArea.rows >= 3 ? inset(mainArea, [0, 1]) : mainArea
-    const subFrame = createSubRectFrame(frame, padded)
+    const subFrame = createSubRectFrame(frame, padded, deps.sessionManager.getFrameSerial(surface.id))
     const trapsBefore = frame.traps.length
     renderSession(subFrame, session, bypaneComponentRegistry)
     deps.sessionManager.recordRenderedModal(surface.id, frame.traps.length > trapsBefore)
