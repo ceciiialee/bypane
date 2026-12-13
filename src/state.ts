@@ -753,7 +753,7 @@ export class WorkspaceStore {
     const submission: UiSubmission = {
       status: "submitted",
       action,
-      state: { ...s.state },
+      state: structuredClone(s.state),
       ...(result !== undefined ? { result } : {}),
       submittedAt: now,
       ...(requestId ? { requestId } : {}),
@@ -1431,21 +1431,23 @@ export class WorkspaceStore {
       : undefined
     const spec: Spec = incomingSpec ?? prev?.spec ?? EMPTY_UI_SPEC
 
-    const state: Record<string, unknown> = prev
-      ? preserve
-        ? {
-            ...(incomingSpec?.state ?? {}),
-            ...prev.state,
-            ...(input.state ?? {}),
-          }
+    const state: Record<string, unknown> = structuredClone(
+      prev
+        ? preserve
+          ? {
+              ...(incomingSpec?.state ?? {}),
+              ...prev.state,
+              ...(input.state ?? {}),
+            }
+          : {
+              ...(incomingSpec?.state ?? {}),
+              ...(input.state ?? {}),
+            }
         : {
-            ...(incomingSpec?.state ?? {}),
+            ...(spec.state ?? {}),
             ...(input.state ?? {}),
-          }
-      : {
-          ...(spec.state ?? {}),
-          ...(input.state ?? {}),
-        }
+          },
+    )
 
     if (input.statePatch) {
       for (const [key, value] of Object.entries(input.statePatch)) {
