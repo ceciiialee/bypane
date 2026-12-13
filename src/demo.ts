@@ -186,7 +186,7 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
       elements: {
         root: {
           type: "Stack",
-          props: { direction: "vertical", gap: 1 },
+          props: { direction: "vertical", gap: 0 },
           children: ["summaryRow", "controlsBox", "latencyBox", "actionsRow"],
         },
         summaryRow: {
@@ -270,7 +270,7 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
             direction: "vertical",
             border: "rounded",
             title: "Controls (Tab to focus · ←/→ or drag sliders)",
-            size: 10,
+            size: 9,
           },
           children: ["replicasSlider", "canarySlider", "regionSeg", "rollbackToggle"],
         },
