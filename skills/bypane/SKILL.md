@@ -30,7 +30,7 @@ any of the following:
 | Time-series, latency, or benchmark metrics | `bypane_present` (`chart`) / `bypane chart` | Braille line chart with min/max/last stats |
 | Screenshot, PDF, video, or archive | `bypane_present` (`image`/`file`) / `bypane show <path>` | Inline PNG preview + `o` opens remotely on host (`rex open`) |
 | Asking user to pick an option, multi-select, or confirm | `bypane_ask` / `bypane ask` | Structured human-only gate instead of numbered chat text |
-| Tuning 2+ parameters, presets, or inspecting a timeline | `bypane_ui` / `bypane ui` | Live sliders, toggles, segmented pickers, reactive `{{expr}}` stats, Gantt/step timeline |
+| Tuning 2+ parameters, forms, dashboards, or timelines | `bypane_ui` / `bypane ui` | `@json-render/tui` specs with 16 built-in widgets + `Slider`/`Toggle`/`Segmented`/`Timeline`, live patches, and confirm dialogs |
 | Custom visualization, shader, canvas, physics, or bespoke tool | `bypane_app` / `bypane app` | Isolated TypeScript `tui-sdk` worker with full drawing and mouse/keyboard |
 | Tracking multi-step session progress, file edits, & subagents | `bypane_activity` / `bypane activity` | Folded phase/milestone rail with diff chips, branching subagent lanes, `Enter` to open files |
 
@@ -91,37 +91,36 @@ bypane state plan
 
 <!-- failed: SKILL.md omitted node/expression schemas so agents had to guess prop names on first use (2026-12-06); outcome: self-contained schema enables first-try valid UIs; n=1 -->
 
-Pass `{ id?, title, state?, root, wait?, preserveState? }` (`wait: true` blocks until the human presses a `submit: true` button).
+Powered by `@json-render/tui`. Pass `{ id?, title?, spec, patches?, statePatch?, state?, wait?, preserveState? }` (or pipe a bare `@json-render/tui` spec `{ root, state?, elements }` to `bypane ui`). Setting `wait: true` blocks until the human triggers a `submit` or `exit` action (or presses `Esc`).
 
-- **Layout:** `col { gap?, children }`, `row { gap?, children }`, `box { title?, child | children }`, `divider { label? }`
-- **Display:** `text { content, tone? }`, `badge { text, tone? }`, `stat { label, value, delta?, tone? }`, `markdown { content }`, `meter { label?, value, min, max, format?, tone? }`, `sparkline { label?, values }`, `chart { title?, unit?, min?, max?, series: [{ name, values: number[] | { points, expr }, color? }] }`, `canvas { ... }`, `table { columns, rows, bind? }`
-- **Controls (bind to `state[bind]`):**
-  - `slider { bind, label, min, max, step?, unit? }`
-  - `toggle { bind, label, description? }`
-  - `segmented { bind, label?, options }` (`string[]` or `{ value, label }[]`)
-  - `select { bind, label?, options }`, `checkboxes { bind, label?, options }`, `input { bind, label?, placeholder? }`
-  - `timeline { bind, mode?: "steps" | "gantt", unit?, min?, max?, items: [{ id, label, status?: "done"|"active"|"pending"|"error", start?, end?, meta?, detail? }] }`
-  - `button { action, label, variant?: "primary"|"default"|"danger", submit?: boolean, set?: Record }`
-- **Reactive `{{expr}}`:** Supports arithmetic, comparisons, ternaries (`a > 5 ? 'warn' : 'ok'`), `visible: "{{expr}}"`, helpers (`min`, `max`, `clamp`, `round`, `floor`, `ceil`, `abs`, `sqrt`, `pow`, `sin`, `cos`, `fixed`, `upper`, `lower`), formula series (`{ points: 24, expr }` with `i`, `t` in `0..1`, `n`), and selected timeline item fields `{{<bind>_item.label}}` / `.status` / `.start` / `.end` / `.detail`.
-- **Tones:** `default` | `heading` | `muted` | `primary` | `success` | `warn` | `danger` | `code` | `#rrggbb`.
+- **Spec shape:** `{ root: "<id>", state?: { ... }, elements: { "<id>": { type, props, children, on?, visible?, repeat?, watch? } } }`
+- **16 built-in `@json-render/tui` widgets:**
+  - Layout & overlays: `Stack { direction?: "vertical"|"horizontal", gap?, padding?, border?, title?, size? }`, `Tabs { items, value? }`, `ScrollArea { lines?, content?, mode?: "plain"|"markdown"|"diff" }`, `Dialog { title?, open?, width?, height? }`
+  - Display: `Text { content, tone?, bold?, wrap? }`, `Markdown { content }`, `Table { columns, rows, value? }`, `Meter { value (0..1), label?, tone? }`, `Sparkline { values, label?, min?, max? }`, `Chart { series: [{ values, tone? }], min?, max? }`, `Canvas { mode?: "blocks"|"braille", shapes }`
+  - Inputs & actions: `Listbox { items, value? }`, `Input { value?, label?, placeholder? }`, `Textarea { value?, label? }`, `CheckboxGroup { items, value? }`, `Button { label, tone?, disabled? }` (`on.press`)
+- **4 custom `bypane` controls (registered in the same registry, two-way `$bindState` on `value`):**
+  - `Slider { value, label, min, max, step?, unit? }`
+  - `Toggle { value, label, onLabel?, offLabel?, description? }`
+  - `Segmented { value, label?, options }` (`string[]` or `{ value, label }[]`)
+  - `Timeline { value?, label?, mode?: "steps"|"gantt", unit?, min?, max?, items: [{ id, label, status?: "done"|"active"|"pending"|"warn"|"error", start?, end?, meta?, detail? }] }`
+- **Reactive bindings & expressions (JSON Pointer paths like `"/replicas"`):** `{ "$state": "/path" }`, `{ "$bindState": "/path" }`, `{ "$template": "${/replicas} pods" }`, `{ "$cond": ..., "$then": ..., "$else": ... }`, `visible`, `repeat`, `watch`.
+- **Actions:**
+  - Built-in: `setState { statePath, value }`, `pushState`, `removeState`, `exit { result?, exitCode? }`, plus `confirm: { title, message, confirmLabel?, cancelLabel?, variant? }` on any action binding.
+  - `bypane` custom actions: `submit { action?, result? }` (resolves `--wait` & pushes feedback to chat), `send { message?, action? }` (pushes update to chat without closing), `toast { message, tone? }`.
+- **In-place live updates:** Re-call `bypane_ui` with the same `id` and pass `patches` (RFC 6902 `JsonPatch[]`), `statePatch` (`{ "/path": val }` or `{ key: val }`), or a new `spec` (`preserveState: true` by default).
 
 ```bash
 bypane ui --id tuner --title "Rollout Tuner" --wait <<'EOF'
 {
+  "root": "root",
   "state": { "replicas": 4, "canaryPct": 20, "region": "us-east", "autoRollback": true },
-  "root": {
-    "type": "col", "gap": 1,
-    "children": [
-      { "type": "row", "gap": 1, "children": [
-        { "type": "box", "title": "Cost", "child": { "type": "stat", "label": "{{replicas}} pods", "value": "${{replicas * 38}}/mo" } },
-        { "type": "box", "title": "Exposure", "child": { "type": "meter", "value": "{{canaryPct}}", "min": 0, "max": 100 } }
-      ]},
-      { "type": "slider", "bind": "replicas", "label": "Replicas", "min": 1, "max": 16, "step": 1, "unit": "pods" },
-      { "type": "slider", "bind": "canaryPct", "label": "Canary", "min": 5, "max": 100, "step": 5, "unit": "%" },
-      { "type": "segmented", "bind": "region", "label": "Region", "options": ["us-east", "eu-west", "global"] },
-      { "type": "toggle", "bind": "autoRollback", "label": "Auto-rollback on error spike" },
-      { "type": "button", "action": "apply", "label": "Apply Rollout", "variant": "primary", "submit": true }
-    ]
+  "elements": {
+    "root": { "type": "Stack", "props": { "direction": "vertical", "gap": 1 }, "children": ["summary", "replicas", "region", "rollback", "apply"] },
+    "summary": { "type": "Text", "props": { "content": { "$template": "${/replicas} pods in ${/region} (${/canaryPct}% canary)" }, "tone": "primary", "bold": true }, "children": [] },
+    "replicas": { "type": "Slider", "props": { "value": { "$bindState": "/replicas" }, "label": "Replicas", "min": 1, "max": 16, "step": 1, "unit": "pods" }, "children": [] },
+    "region": { "type": "Segmented", "props": { "value": { "$bindState": "/region" }, "label": "Region", "options": ["us-east", "eu-west", "global"] }, "children": [] },
+    "rollback": { "type": "Toggle", "props": { "value": { "$bindState": "/autoRollback" }, "label": "Auto-rollback on error spike" }, "children": [] },
+    "apply": { "type": "Button", "props": { "label": "Apply Rollout", "tone": "primary" }, "on": { "press": { "action": "submit", "params": { "action": "apply" } } }, "children": [] }
   }
 }
 EOF

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { JsonPatch, Spec } from "@json-render/core"
 import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs"
 import { basename, extname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -32,7 +33,6 @@ import type {
   PresentInput,
   PresentUiInput,
   TableColumnDef,
-  UiNode,
 } from "./types.ts"
 import { bypaneTheme, createBypaneUi } from "./ui.ts"
 
@@ -51,7 +51,7 @@ Usage:
   bypane chart --series name:1,2,3 [flags]       Show braille chart (flags or JSON stdin)
   bypane log [--title <t>] [--id <id>] [--append] Stream lines from stdin into a log surface
   bypane ask --prompt <q> [flags]                Ask human a gated decision (blocks until submit)
-  bypane ui [spec.json] [--wait] [flags]         Render a generative UI tree (sliders, timelines, charts…)
+  bypane ui [spec.json] [--wait] [flags]         Render a @json-render/tui spec, patches, or statePatch
   bypane app [file.ts] [--code <ts>] [flags]     Run a custom tui-sdk app in an isolated companion worker
   bypane list | state [id] | close [id] | demo   Inspect or manage active workspace
 
@@ -439,7 +439,7 @@ async function pushDemoToSession(
         id: s.id,
         kind: "ui",
         title: s.title,
-        root: s.root,
+        spec: s.spec,
         state: s.state,
         wait: s.submission.status === "pending",
         origin,
@@ -1020,27 +1020,52 @@ async function main(): Promise<void> {
     const file = parsed.positionals[0]
     const raw = (file ? readFileSync(resolve(file), "utf8") : await readStdinAll()).trim()
     if (!raw) {
-      process.stderr.write('Usage: cat ui.json | bypane ui [--id <id>] [--title <t>] [--wait]\n')
+      process.stderr.write('Usage: cat spec.json | bypane ui [--id <id>] [--title <t>] [--wait]\n')
       process.exit(1)
     }
-    const spec = JSON.parse(raw) as Record<string, unknown>
-    const isBareNode = typeof spec.type === "string" && !("root" in spec) && !("body" in spec)
-    const root = (isBareNode ? spec : (spec.root ?? spec.body)) as UiNode | undefined
-    if (!root || typeof root !== "object" || typeof root.type !== "string") {
-      process.stderr.write("Error: UI spec must include a valid root/body node with a `type` field.\n")
+    const input = JSON.parse(raw) as Record<string, unknown>
+    const isBareSpec =
+      typeof input.root === "string" &&
+      input.elements !== null &&
+      typeof input.elements === "object" &&
+      !Array.isArray(input.elements)
+    const rawSpec = isBareSpec
+      ? input
+      : input.spec && typeof input.spec === "object" && !Array.isArray(input.spec)
+        ? (input.spec as Record<string, unknown>)
+        : undefined
+    const spec =
+      rawSpec &&
+      typeof rawSpec.root === "string" &&
+      rawSpec.elements !== null &&
+      typeof rawSpec.elements === "object" &&
+      !Array.isArray(rawSpec.elements)
+        ? (rawSpec as unknown as Spec)
+        : undefined
+    const patches = Array.isArray(input.patches) ? (input.patches as JsonPatch[]) : undefined
+    const statePatch =
+      input.statePatch && typeof input.statePatch === "object" && !Array.isArray(input.statePatch)
+        ? (input.statePatch as Record<string, unknown>)
+        : undefined
+    if (!spec && (!patches || patches.length === 0) && !statePatch) {
+      process.stderr.write(
+        "Error: UI input must include a valid @json-render/tui `spec` ({ root, elements }), `patches`, or `statePatch`.\n",
+      )
       process.exit(1)
     }
-    const wait = Boolean(parsed.flags.wait || spec.wait)
+    const wait = Boolean(parsed.flags.wait || input.wait)
     const payload: PresentUiInput = {
-      id: strFlag(parsed.flags, "id") ?? (typeof spec.id === "string" ? spec.id : undefined),
+      id: strFlag(parsed.flags, "id") ?? (typeof input.id === "string" ? input.id : undefined),
       kind: "ui",
-      title: strFlag(parsed.flags, "title") ?? (typeof spec.title === "string" ? spec.title : "Interactive UI"),
-      root,
+      title: strFlag(parsed.flags, "title") ?? (typeof input.title === "string" ? input.title : undefined),
+      spec,
+      patches,
+      statePatch,
       state:
-        spec.state && typeof spec.state === "object" && !Array.isArray(spec.state)
-          ? (spec.state as Record<string, unknown>)
+        !isBareSpec && input.state && typeof input.state === "object" && !Array.isArray(input.state)
+          ? (input.state as Record<string, unknown>)
           : undefined,
-      preserveState: typeof spec.preserveState === "boolean" ? spec.preserveState : undefined,
+      preserveState: typeof input.preserveState === "boolean" ? input.preserveState : undefined,
       wait,
       origin,
       focus: wait ? true : focus,

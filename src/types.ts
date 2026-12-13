@@ -1,6 +1,5 @@
+import type { JsonPatch, Spec } from "@json-render/core"
 import type { ActivityEvent, ActivityViewMode } from "./activity.ts"
-import type { SeriesValuesSpec } from "./expr.ts"
-import type { TimelineItem } from "./primitives.ts"
 
 export type SurfaceKind = "markdown" | "file" | "image" | "table" | "chart" | "log" | "ask" | "ui" | "app" | "activity"
 
@@ -156,145 +155,36 @@ export interface AskSurface extends SurfaceBase {
   answer: AskAnswer
 }
 
-export type UiCanvasShape =
-  | { kind: "line"; x0: number | string; y0: number | string; x1: number | string; y1: number | string; color?: string }
-  | { kind: "rect"; x: number | string; y: number | string; width: number | string; height: number | string; color?: string }
-  | { kind: "circle"; x: number | string; y: number | string; radius: number | string; color?: string }
-  | { kind: "dot"; x: number | string; y: number | string; color?: string }
-
-export interface UiOption {
-  value: string
-  label: string
-}
-
-export interface UiNodeBase {
-  /** Positive cells (rows in col / cols in row) or negative flex weight (-1, -2). Omit for intrinsic sizing. */
-  size?: number
-  /** Optional boolean or {{expr}} condition to show/hide this node reactively. */
-  visible?: boolean | string
-}
-
-export type UiNode =
-  | (UiNodeBase & { type: "col"; gap?: number; children: UiNode[] })
-  | (UiNodeBase & { type: "row"; gap?: number; children: UiNode[] })
-  | (UiNodeBase & { type: "box"; title?: string; padding?: number; child?: UiNode; children?: UiNode[] })
-  | (UiNodeBase & { type: "divider"; label?: string })
-  | (UiNodeBase & { type: "text"; content: string; tone?: string; bold?: boolean })
-  | (UiNodeBase & { type: "badge"; label: string; tone?: string })
-  | (UiNodeBase & { type: "stat"; label: string; value: string; delta?: string; tone?: string })
-  | (UiNodeBase & { type: "markdown"; content: string; rows?: number })
-  | (UiNodeBase & {
-      type: "meter"
-      label?: string
-      value: number | string
-      min?: number
-      max?: number
-      format?: string
-      tone?: string
-    })
-  | (UiNodeBase & {
-      type: "sparkline"
-      label?: string
-      values: SeriesValuesSpec
-      tone?: string
-      rows?: number
-    })
-  | (UiNodeBase & {
-      type: "chart"
-      title?: string
-      series: { name: string; color?: string; values: SeriesValuesSpec }[]
-      unit?: string
-      min?: number
-      max?: number
-      rows?: number
-    })
-  | (UiNodeBase & {
-      type: "canvas"
-      mode?: "braille" | "blocks"
-      rows?: number
-      shapes: UiCanvasShape[]
-    })
-  | (UiNodeBase & {
-      type: "table"
-      columns: (string | TableColumnDef)[]
-      rows: (string[] | Record<string, unknown>)[]
-      bind?: string
-      rowsHeight?: number
-    })
-  | (UiNodeBase & {
-      type: "slider"
-      bind: string
-      label: string
-      min: number
-      max: number
-      step?: number
-      unit?: string
-    })
-  | (UiNodeBase & {
-      type: "toggle"
-      bind: string
-      label: string
-      onLabel?: string
-      offLabel?: string
-      description?: string
-    })
-  | (UiNodeBase & {
-      type: "segmented"
-      bind: string
-      label?: string
-      options: (string | UiOption)[]
-    })
-  | (UiNodeBase & {
-      type: "select"
-      bind: string
-      label?: string
-      options: (string | UiOption)[]
-      rows?: number
-    })
-  | (UiNodeBase & {
-      type: "checkboxes"
-      bind: string
-      label?: string
-      options: (string | UiOption)[]
-      rows?: number
-    })
-  | (UiNodeBase & {
-      type: "input"
-      bind: string
-      label?: string
-      placeholder?: string
-    })
-  | (UiNodeBase & {
-      type: "timeline"
-      bind?: string
-      label?: string
-      mode?: "steps" | "gantt"
-      items: TimelineItem[]
-      min?: number
-      max?: number
-      unit?: string
-      rows?: number
-    })
-  | (UiNodeBase & {
-      type: "button"
-      action: string
-      label: string
-      variant?: "primary" | "default" | "danger"
-      submit?: boolean
-      set?: Record<string, unknown>
-    })
-
 export type UiSubmission =
   | { status: "idle" }
   | { status: "pending" }
-  | { status: "submitted"; action: string; state: Record<string, unknown>; submittedAt: number }
+  | {
+      status: "submitted"
+      action: string
+      state: Record<string, unknown>
+      result?: unknown
+      submittedAt: number
+    }
   | { status: "cancelled"; submittedAt: number }
+
+export interface UiPendingUpdate {
+  spec?: Spec
+  patches?: JsonPatch[]
+  statePatch?: Record<string, unknown>
+  preserveState: boolean
+}
 
 export interface UiSurface extends SurfaceBase {
   kind: "ui"
-  root: UiNode
+  /** Current `@json-render/tui` spec (`{ root, state?, elements }`). */
+  spec: Spec
+  /** Incremented whenever the agent pushes a new spec, patches, or statePatch. */
+  revision: number
+  /** Latest reactive state snapshot synced from `TuiSession`. */
   state: Record<string, unknown>
-  /** Last non-submit button action clicked by the human. */
+  /** Queued updates to apply in place to the live `TuiSession`. */
+  pendingUpdates: UiPendingUpdate[]
+  /** Last non-submit action triggered by the human. */
   lastAction?: { action: string; at: number }
   submission: UiSubmission
 }
@@ -431,14 +321,16 @@ export interface PresentAskInput {
 export interface PresentUiInput {
   id?: string
   kind: "ui"
-  title: string
-  /** Declarative composable UI tree. */
-  root?: UiNode
-  /** Alias for `root` (ergonomic when passing `{ body: { type: "col", ... } }`). */
-  body?: UiNode
-  /** Initial reactive state map (e.g. `{ replicas: 4, region: "us-east" }`). */
+  title?: string
+  /** Standard `@json-render/tui` spec (`{ root, state?, elements }`). */
+  spec?: Spec
+  /** Optional streaming/incremental JSON patches to apply in place to an existing surface ID. */
+  patches?: JsonPatch[]
+  /** Optional state updates (top-level keys or JSON Pointer paths) applied in place via `session.setValue`. */
+  statePatch?: Record<string, unknown>
+  /** Optional initial state merged into `spec.state`. */
   state?: Record<string, unknown>
-  /** When true, marks this UI as awaiting human submit (e.g. via a `submit: true` button). */
+  /** When true, marks this UI as awaiting human submit/exit. */
   wait?: boolean
   /** Preserve existing human-edited state keys when updating the same surface ID (default true). */
   preserveState?: boolean

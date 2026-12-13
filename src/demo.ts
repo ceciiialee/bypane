@@ -175,148 +175,208 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
     title: "Tuner",
     origin: { mux: "standalone", label: "demo-agent" },
     focus: false,
-    state: {
-      replicas: 4,
-      canaryPct: 20,
-      region: "us-east",
-      autoRollback: true,
-    },
-    root: {
-      type: "col",
-      gap: 1,
-      children: [
-        {
-          type: "row",
-          gap: 1,
-          children: [
-            {
-              type: "box",
-              title: "Est. Cost",
-              child: {
-                type: "stat",
-                label: "{{replicas}} pods · {{region}}",
-                value: "${{replicas * 38}}/mo",
-                delta: "{{region == 'global' ? '+2x edge' : 'single region'}}",
-                tone: "{{replicas > 10 ? 'warn' : 'primary'}}",
-              },
-            },
-            {
-              type: "box",
-              title: "Projected p99",
-              child: {
-                type: "stat",
-                label: "at {{canaryPct}}% traffic",
-                value: "{{round(14 + 48 / sqrt(replicas))}} ms",
-                delta: "{{autoRollback ? 'guard ON' : 'guard OFF'}}",
-                tone: "{{replicas >= 4 ? 'success' : 'warn'}}",
-              },
-            },
-            {
-              type: "box",
-              title: "Blast Radius",
-              child: {
-                type: "meter",
-                label: "Canary exposure",
-                value: "{{canaryPct}}",
-                min: 0,
-                max: 100,
-                format: "{{percent}}%",
-                tone: "{{canaryPct > 50 ? 'warn' : 'success'}}",
-              },
-            },
-          ],
+    spec: {
+      root: "root",
+      state: {
+        replicas: 4,
+        canaryPct: 20,
+        region: "us-east",
+        autoRollback: true,
+      },
+      elements: {
+        root: {
+          type: "Stack",
+          props: { direction: "vertical", gap: 1 },
+          children: ["summaryRow", "controlsBox", "latencyBox", "actionsRow"],
         },
-        {
-          type: "box",
-          title: "Controls (Tab to focus · ←/→ or drag sliders)",
-          children: [
-            {
-              type: "slider",
-              bind: "replicas",
-              label: "Replicas",
-              min: 1,
-              max: 16,
-              step: 1,
-              unit: "pods",
-            },
-            {
-              type: "slider",
-              bind: "canaryPct",
-              label: "Canary traffic",
-              min: 5,
-              max: 100,
-              step: 5,
-              unit: "%",
-            },
-            {
-              type: "segmented",
-              bind: "region",
-              label: "Region",
-              options: [
-                { value: "us-east", label: "us-east" },
-                { value: "eu-west", label: "eu-west" },
-                { value: "global", label: "global" },
-              ],
-            },
-            {
-              type: "toggle",
-              bind: "autoRollback",
-              label: "Auto-rollback on error spike",
-              description: "halts rollout if 5xx > 0.5%",
-            },
-          ],
+        summaryRow: {
+          type: "Stack",
+          props: { direction: "horizontal", gap: 1, size: 4 },
+          children: ["topologyCard", "guardCard", "exposureCard"],
         },
-        {
-          type: "chart",
-          title: "Simulated p99 Latency Curve",
-          unit: "ms",
-          min: 0,
-          max: 80,
-          series: [
-            {
-              name: "p99",
-              color: "#7aa2ff",
-              values: {
-                points: 24,
-                expr: "round(14 + (48 / sqrt(replicas)) * (0.65 + 0.55 * t) + sin(t * 9) * 1.6, 1)",
-              },
-            },
-            {
-              name: "p50",
-              color: "#5fd787",
-              values: {
-                points: 24,
-                expr: "round(6 + (16 / sqrt(replicas)) * (0.75 + 0.35 * t), 1)",
-              },
-            },
-          ],
+        topologyCard: {
+          type: "Stack",
+          props: { direction: "vertical", border: "rounded", title: "Topology" },
+          children: ["topologyLine", "topologyScope"],
         },
-        {
-          type: "row",
-          gap: 1,
-          children: [
-            {
-              type: "button",
-              action: "preset-safe",
-              label: "Safe Default",
-              set: { replicas: 4, canaryPct: 10, region: "us-east", autoRollback: true },
-            },
-            {
-              type: "button",
-              action: "preset-scale",
-              label: "High Scale",
-              set: { replicas: 12, canaryPct: 50, region: "global", autoRollback: true },
-            },
-            {
-              type: "button",
-              action: "apply",
-              label: "Apply Rollout",
-              variant: "primary",
-              submit: true,
-            },
-          ],
+        topologyLine: {
+          type: "Text",
+          props: {
+            content: { $template: "${/replicas} pods · ${/region}" },
+            tone: "primary",
+            bold: true,
+          },
+          children: [],
         },
-      ],
+        topologyScope: {
+          type: "Text",
+          props: {
+            content: {
+              $cond: { $state: "/region", eq: "global" },
+              $then: "+2x global edge",
+              $else: "single region",
+            },
+            tone: "muted",
+          },
+          children: [],
+        },
+        guardCard: {
+          type: "Stack",
+          props: { direction: "vertical", border: "rounded", title: "Canary Traffic" },
+          children: ["trafficLine", "guardLine"],
+        },
+        trafficLine: {
+          type: "Text",
+          props: {
+            content: { $template: "${/canaryPct}% traffic" },
+            tone: "success",
+            bold: true,
+          },
+          children: [],
+        },
+        guardLine: {
+          type: "Text",
+          props: {
+            content: {
+              $cond: { $state: "/autoRollback" },
+              $then: "auto-rollback ON",
+              $else: "auto-rollback OFF",
+            },
+            tone: {
+              $cond: { $state: "/autoRollback" },
+              $then: "success",
+              $else: "destructive",
+            },
+          },
+          children: [],
+        },
+        exposureCard: {
+          type: "Stack",
+          props: { direction: "vertical", border: "rounded", title: "Blast Radius" },
+          children: ["exposureMeter"],
+        },
+        exposureMeter: {
+          type: "Meter",
+          props: {
+            label: "Canary exposure",
+            value: 0.2,
+            tone: "success",
+          },
+          children: [],
+        },
+        controlsBox: {
+          type: "Stack",
+          props: {
+            direction: "vertical",
+            border: "rounded",
+            title: "Controls (Tab to focus · ←/→ or drag sliders)",
+            size: 10,
+          },
+          children: ["replicasSlider", "canarySlider", "regionSeg", "rollbackToggle"],
+        },
+        replicasSlider: {
+          type: "Slider",
+          props: {
+            value: { $bindState: "/replicas" },
+            label: "Replicas",
+            min: 1,
+            max: 16,
+            step: 1,
+            unit: "pods",
+          },
+          children: [],
+        },
+        canarySlider: {
+          type: "Slider",
+          props: {
+            value: { $bindState: "/canaryPct" },
+            label: "Canary traffic",
+            min: 5,
+            max: 100,
+            step: 5,
+            unit: "%",
+          },
+          children: [],
+        },
+        regionSeg: {
+          type: "Segmented",
+          props: {
+            value: { $bindState: "/region" },
+            label: "Region",
+            options: [
+              { value: "us-east", label: "us-east" },
+              { value: "eu-west", label: "eu-west" },
+              { value: "global", label: "global" },
+            ],
+          },
+          children: [],
+        },
+        rollbackToggle: {
+          type: "Toggle",
+          props: {
+            value: { $bindState: "/autoRollback" },
+            label: "Auto-rollback on error spike",
+            description: "halts rollout if 5xx > 0.5%",
+          },
+          children: [],
+        },
+        latencyBox: {
+          type: "Stack",
+          props: { direction: "vertical", border: "rounded", title: "p99 / p50 Latency Trend (ms)" },
+          children: ["latencyChart"],
+        },
+        latencyChart: {
+          type: "Chart",
+          props: {
+            min: 0,
+            max: 80,
+            series: [
+              { values: [30, 32, 34, 33, 36, 38, 37, 40, 41, 39, 43, 44], tone: "primary" },
+              { values: [12, 13, 13, 14, 14, 15, 15, 16, 16, 15, 17, 17], tone: "success" },
+            ],
+          },
+          children: [],
+        },
+        actionsRow: {
+          type: "Stack",
+          props: { direction: "horizontal", gap: 1, size: 1 },
+          children: ["presetSafeBtn", "presetScaleBtn", "applyBtn"],
+        },
+        presetSafeBtn: {
+          type: "Button",
+          props: { label: "Safe Default" },
+          on: {
+            press: [
+              { action: "setState", params: { statePath: "/replicas", value: 4 } },
+              { action: "setState", params: { statePath: "/canaryPct", value: 10 } },
+              { action: "setState", params: { statePath: "/region", value: "us-east" } },
+              { action: "setState", params: { statePath: "/autoRollback", value: true } },
+            ],
+          },
+          children: [],
+        },
+        presetScaleBtn: {
+          type: "Button",
+          props: { label: "High Scale" },
+          on: {
+            press: [
+              { action: "setState", params: { statePath: "/replicas", value: 12 } },
+              { action: "setState", params: { statePath: "/canaryPct", value: 50 } },
+              { action: "setState", params: { statePath: "/region", value: "global" } },
+              { action: "setState", params: { statePath: "/autoRollback", value: true } },
+            ],
+          },
+          children: [],
+        },
+        applyBtn: {
+          type: "Button",
+          props: { label: "Apply Rollout", tone: "primary" },
+          on: {
+            press: { action: "submit", params: { action: "apply" } },
+          },
+          children: [],
+        },
+      },
     },
   })
 
@@ -335,19 +395,31 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
     title: "Timeline",
     origin: { mux: "standalone", label: "demo-agent" },
     focus: false,
-    state: {
-      stage: "canary",
-    },
-    root: {
-      type: "col",
-      gap: 1,
-      children: [
-        {
-          type: "box",
-          title: "Pipeline Waterfall (↑/↓ or click stage to inspect)",
-          child: {
-            type: "timeline",
-            bind: "stage",
+    spec: {
+      root: "root",
+      state: {
+        stage: "canary",
+      },
+      elements: {
+        root: {
+          type: "Stack",
+          props: { direction: "vertical", gap: 1 },
+          children: ["waterfallBox", "selectedBox", "progressMeter"],
+        },
+        waterfallBox: {
+          type: "Stack",
+          props: {
+            direction: "vertical",
+            border: "rounded",
+            title: "Pipeline Waterfall (↑/↓ or click stage to inspect)",
+            size: 9,
+          },
+          children: ["pipelineTimeline"],
+        },
+        pipelineTimeline: {
+          type: "Timeline",
+          props: {
+            value: { $bindState: "/stage" },
             mode: "gantt",
             unit: "s",
             min: 0,
@@ -360,16 +432,16 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
                 start: 0,
                 end: 14,
                 meta: "14s",
-                detail: "tsc --noEmit passed across 12 source files with 0 warnings.",
+                detail: "tsc --noEmit passed across source files with 0 warnings.",
               },
               {
                 id: "build",
-                label: "scriptc Native Build",
+                label: "Build Package",
                 status: "done",
                 start: 14,
                 end: 36,
                 meta: "22s",
-                detail: "Compiled 1.9 MB native binary (darwin-arm64 + linux-x64).",
+                detail: "Compiled TypeScript output cleanly.",
               },
               {
                 id: "tests",
@@ -400,47 +472,41 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
               },
             ],
           },
+          children: [],
         },
-        {
-          type: "box",
-          title: "Selected Stage · {{stage_item.label}}",
-          children: [
-            {
-              type: "row",
-              gap: 2,
-              children: [
-                {
-                  type: "stat",
-                  label: "Status",
-                  value: "{{upper(stage_item.status)}}",
-                  tone: "{{stage_item.status == 'done' ? 'success' : stage_item.status == 'active' ? 'primary' : 'muted'}}",
-                },
-                {
-                  type: "stat",
-                  label: "Window",
-                  value: "{{stage_item.start}}s → {{stage_item.end}}s",
-                  delta: "{{stage_item.end - stage_item.start}}s span",
-                  tone: "code",
-                },
-              ],
-            },
-            {
-              type: "text",
-              content: "{{stage_item.detail}}",
-              tone: "default",
-            },
-          ],
+        selectedBox: {
+          type: "Stack",
+          props: { direction: "vertical", border: "rounded", title: "Selected Stage", size: 4 },
+          children: ["selectedStageText", "selectedHintText"],
         },
-        {
-          type: "meter",
-          label: "Overall release progress",
-          value: 72,
-          min: 0,
-          max: 100,
-          format: "{{percent}}% complete",
-          tone: "primary",
+        selectedStageText: {
+          type: "Text",
+          props: {
+            content: { $template: "Stage: ${/stage}" },
+            tone: "primary",
+            bold: true,
+          },
+          children: [],
         },
-      ],
+        selectedHintText: {
+          type: "Text",
+          props: {
+            content: "Use ↑/↓ or click any row in the waterfall to change the active stage.",
+            tone: "muted",
+          },
+          children: [],
+        },
+        progressMeter: {
+          type: "Meter",
+          props: {
+            label: "Overall release progress (72%)",
+            value: 0.72,
+            tone: "primary",
+            size: 2,
+          },
+          children: [],
+        },
+      },
     },
   })
 

@@ -67,7 +67,7 @@ import type {
   SurfaceNote,
   TableSurface,
 } from "./types.ts"
-import { drawUiSurface, uiFooterHints } from "./ui-surface.ts"
+import { drawUiSurface, uiFooterHints, UiSessionManager } from "./ui-surface.ts"
 
 const SERIES_COLORS = ["#7aa2ff", "#5fd787", "#f5a623", "#ff7a90", "#bb9af7", "#7dcfff"] as const
 
@@ -312,8 +312,40 @@ export function createBypaneUi(
     },
   })
 
+  const uiSessions = new UiSessionManager(store, {
+    onUiSubmit: (surface) => {
+      if (lastFrame && (surface.origin?.paneId || hooks.onSendFeedback)) {
+        triggerSendFeedback(lastFrame, surface)
+      }
+    },
+    onUiSend: (surface, message) => {
+      if (!lastFrame) return
+      const base = formatFeedbackSummary(surface)
+      const payload = message && message.trim() ? `${base}\n${message.trim()}` : base
+      const res = hooks.onSendFeedback
+        ? hooks.onSendFeedback(surface, payload)
+        : sendToOriginPane(surface.origin, payload)
+      if (res.ok) {
+        const now = Date.now()
+        for (const n of surface.notes) {
+          if (n.sentAt === undefined) n.sentAt = now
+        }
+        store.setToast(`Sent update via ${res.via}`, "success")
+      } else {
+        lastFrame.copy(payload)
+        store.setToast("Copied update to clipboard (no mux origin pane)", "info")
+      }
+    },
+    onRedraw: () => {
+      store.notify()
+    },
+  })
+
+  uiSessions.reconcileAll()
+
   const unsubscribeStore = store.subscribe(() => {
     appHost.reconcile(store.activeSurface()?.id ?? "")
+    uiSessions.reconcileAll()
   })
 
   function getMarkdown(frame: Frame) {
@@ -1380,7 +1412,7 @@ export function createBypaneUi(
         if (active.kind === "file" || active.kind === "image") hints.push("o open")
         if (active.kind === "markdown" && active.checklist.length > 0) hints.push("Tab checks")
         if (active.kind === "markdown" || (active.kind === "file" && !active.binary)) hints.push("drag select")
-        if (active.kind === "ui") hints.push(...uiFooterHints(active.root))
+        if (active.kind === "ui") hints.push(...uiFooterHints(active.spec))
         if (active.kind === "app" && active.hints && active.hints.length > 0) hints.push(...active.hints)
         if (active.kind === "app" && active.captureKeys) {
           hints.push("Ctrl+E note", "Ctrl+S send", "Ctrl+W close", "?")
@@ -1516,6 +1548,7 @@ export function createBypaneUi(
     lastFrame = frame
     const active = store.activeSurface()
     appHost.reconcile(active?.id ?? "")
+    uiSessions.reconcileAll()
     const headerRows = store.surfaces.length > 0 ? 3 : 2
     const footerRows = active?.origin?.mux === "phux" && frame.rect.rows >= 14 && frame.rect.columns >= 20 ? 4 : 2
     const [headerRect, bodyRect, footerRect] = split(frame.rect, "rows", [headerRows, -1, footerRows])
@@ -1541,16 +1574,9 @@ export function createBypaneUi(
       } else if (active.kind === "ask") {
         drawAskSurface(frame, bodyRect, active)
       } else if (active.kind === "ui") {
-        drawUiSurface(frame, bodyRect, active, store, {
-          charts: chartCache,
-          canvases: canvasCache,
-          getMarkdown,
+        drawUiSurface(frame, bodyRect, active, {
+          sessionManager: uiSessions,
           drawNotesStrip,
-          onUiSubmit: (f, surface) => {
-            if (surface.origin?.paneId || hooks.onSendFeedback) {
-              triggerSendFeedback(f, surface)
-            }
-          },
         })
       } else if (active.kind === "app") {
         drawAppSurface(frame, bodyRect, active)
@@ -1566,7 +1592,16 @@ export function createBypaneUi(
       }
     }
 
-    if (headerRect) drawTabsBar(frame, headerRect)
+    if (headerRect) {
+      const uiModalOpen = Boolean(active?.kind === "ui" && uiSessions.hasOpenModal(active.id))
+      if (uiModalOpen) {
+        const trappedFocusables = [...frame.focusables]
+        drawTabsBar(frame, headerRect)
+        frame.focusables = trappedFocusables
+      } else {
+        drawTabsBar(frame, headerRect)
+      }
+    }
     if (footerRect) drawFooter(frame, footerRect, active)
     drawOverlays(frame)
   }
@@ -1641,9 +1676,14 @@ export function createBypaneUi(
         store.cancelAsk(active.id)
         return true
       }
-      if (active && active.kind === "ui" && active.submission.status === "pending") {
-        store.cancelUi(active.id)
-        return true
+      if (active && active.kind === "ui") {
+        if (uiSessions.hasOpenModal(active.id)) {
+          return false
+        }
+        if (active.submission.status === "pending") {
+          store.cancelUi(active.id)
+          return true
+        }
       }
       if (active && active.kind === "app" && active.submission.status === "pending") {
         store.cancelApp(active.id)
@@ -1680,6 +1720,10 @@ export function createBypaneUi(
     }
 
     if (key.name !== "char" || key.ctrl || key.alt) {
+      return false
+    }
+
+    if (active?.kind === "ui" && uiSessions.hasOpenModal(active.id)) {
       return false
     }
 
@@ -1796,11 +1840,14 @@ export function createBypaneUi(
     if (step.ref.startsWith("ui-submit-")) {
       return step.action === "focus"
     }
+    const active = store.activeSurface()
+    if (active?.kind === "ui" && uiSessions.isHumanOnlyRef(active.id, step.ref)) {
+      return step.action === "focus"
+    }
     if (step.ref.startsWith("note-") || step.component === "dialog") {
       return false
     }
     // Also block untargeted key presses/typing while a pending ask, ui, or app gate is active.
-    const active = store.activeSurface()
     if (
       active?.kind === "app" &&
       active.submission.status === "pending" &&
@@ -1820,6 +1867,7 @@ export function createBypaneUi(
 
   function dispose() {
     unsubscribeStore()
+    uiSessions.disposeAll()
     appHost.disposeAll()
   }
 
