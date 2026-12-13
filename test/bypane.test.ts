@@ -46,6 +46,14 @@ import { runHooksSubcommand, runSetupWizard } from "../src/setup.ts"
 import { BYPANE_SKILL_MD, discoverSkillTargets, installSkillTo, removeSkillFrom } from "../src/skill.ts"
 import { MAX_LOG_LINES, WorkspaceStore } from "../src/state.ts"
 import { openActivityEntry } from "../src/activity-surface.ts"
+import {
+  checkForUpdate,
+  detectInstallMethod,
+  getCachedUpdateInfo,
+  isNewerVersion,
+  runUpdateCommand,
+  UPDATE_CHECK_TTL_MS,
+} from "../src/update.ts"
 import { bypaneTheme, createBypaneUi } from "../src/ui.ts"
 
 // Keep tests hermetic when run inside a real Ghostty or Rex: never probe or split the developer's terminal.
@@ -457,7 +465,10 @@ test("Skill repo file matches embedded SKILL.md, installs/removes safely, and se
     assert.equal(existsSync(agents.path), true)
 
     // Save custom layout config and verify roundtrip
-    saveConfig({ autoDock: true, activityAutoDock: true, splitDirection: "below", splitRatio: 38 }, fakeHome)
+    saveConfig(
+      { autoDock: true, activityAutoDock: true, checkUpdates: true, splitDirection: "below", splitRatio: 38 },
+      fakeHome,
+    )
     const updatedCfg = loadConfig(fakeHome)
     assert.equal(updatedCfg.splitDirection, "below")
     assert.equal(updatedCfg.splitRatio, 38)
@@ -2436,4 +2447,148 @@ test("MCP present returns compact receipt (<1 KB for README) while bypane_state 
       else process.env[k] = v
     }
   }
+})
+
+test("Update checker compares semver, caches for 24h, detects install methods, updates safely, and renders TUI footer badge", async () => {
+  // 1. Semver comparison (including prerelease suppression for stable users)
+  assert.equal(isNewerVersion("0.6.1", "0.6.2"), true)
+  assert.equal(isNewerVersion("0.6.1", "0.7.0"), true)
+  assert.equal(isNewerVersion("0.6.1", "0.6.1"), false)
+  assert.equal(isNewerVersion("0.6.2", "0.6.1"), false)
+  assert.equal(isNewerVersion("0.6.1", "0.7.0-beta.1"), false)
+  assert.equal(isNewerVersion("0.7.0-beta.1", "0.7.0"), true)
+
+  // 2. Cache TTL & config disable/enable
+  const fakeHome = mkdtempSync(join(tmpdir(), "bypane-update-test-"))
+  let fetchCalls = 0
+  const makeFetch =
+    (version: string): typeof fetch =>
+    async () => {
+      fetchCalls++
+      return new Response(JSON.stringify({ version }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+  try {
+    const t0 = 1_700_000_000_000
+    const first = await checkForUpdate({
+      overrideHome: fakeHome,
+      currentVersion: "0.6.1",
+      now: t0,
+      fetchImpl: makeFetch("0.6.2"),
+    })
+    assert.ok(first)
+    assert.equal(first.updateAvailable, true)
+    assert.equal(first.fromCache, false)
+    assert.equal(first.latest, "0.6.2")
+    assert.equal(fetchCalls, 1)
+
+    // Within 24h TTL -> served from cache without hitting network.
+    const second = await checkForUpdate({
+      overrideHome: fakeHome,
+      currentVersion: "0.6.1",
+      now: t0 + 60_000,
+      fetchImpl: makeFetch("0.6.9"),
+    })
+    assert.ok(second)
+    assert.equal(second.fromCache, true)
+    assert.equal(second.latest, "0.6.2")
+    assert.equal(fetchCalls, 1)
+
+    // Synchronous cached lookup works with zero network I/O.
+    const cached = getCachedUpdateInfo({
+      overrideHome: fakeHome,
+      currentVersion: "0.6.1",
+      ignoreDisabled: true,
+    })
+    assert.ok(cached && cached.updateAvailable && cached.latest === "0.6.2")
+
+    // Past 24h TTL -> refreshes from registry.
+    const third = await checkForUpdate({
+      overrideHome: fakeHome,
+      currentVersion: "0.6.1",
+      now: t0 + UPDATE_CHECK_TTL_MS + 1000,
+      fetchImpl: makeFetch("0.7.0"),
+    })
+    assert.ok(third)
+    assert.equal(third.fromCache, false)
+    assert.equal(third.latest, "0.7.0")
+    assert.equal(fetchCalls, 2)
+
+    // Disabling checks persists in config.json and skips checks.
+    assert.equal(await runUpdateCommand({ disable: true }, { overrideHome: fakeHome }), 0)
+    assert.equal(loadConfig(fakeHome).checkUpdates, false)
+    const disabledRes = await checkForUpdate({
+      overrideHome: fakeHome,
+      currentVersion: "0.6.1",
+      now: t0 + UPDATE_CHECK_TTL_MS * 3,
+      fetchImpl: makeFetch("0.8.0"),
+    })
+    assert.equal(disabledRes, null)
+    assert.equal(fetchCalls, 2)
+    assert.equal(await runUpdateCommand({ enable: true }, { overrideHome: fakeHome }), 0)
+    assert.equal(loadConfig(fakeHome).checkUpdates, true)
+
+    // 3. Install method detection
+    assert.equal(detectInstallMethod(join(process.cwd(), "src", "cli.ts")).kind, "git")
+    assert.equal(detectInstallMethod("/home/u/.bun/install/global/node_modules/@bypane/cli/dist/cli.js").kind, "bun")
+    assert.equal(detectInstallMethod("/home/u/.local/share/pnpm/global/5/node_modules/@bypane/cli/dist/cli.js").kind, "pnpm")
+    assert.equal(detectInstallMethod("/home/u/.npm/_npx/abc123/node_modules/@bypane/cli/dist/cli.js").kind, "npx")
+    assert.equal(detectInstallMethod("/usr/local/lib/node_modules/@bypane/cli/dist/cli.js").kind, "npm")
+
+    // 4. Local git checkout refuses to clobber dev symlink unless --global is passed.
+    const executed: { cmd: string; args: string[] }[] = []
+    const fakeExec = ((cmd: string, args?: readonly string[]) => {
+      executed.push({ cmd, args: [...(args ?? [])] })
+      return { status: 0, stdout: "", stderr: "", pid: 1, output: [], signal: null }
+    }) as unknown as typeof import("node:child_process").spawnSync
+
+    const gitExit = await runUpdateCommand(
+      {},
+      {
+        overrideHome: fakeHome,
+        scriptPath: join(process.cwd(), "src", "cli.ts"),
+        currentVersion: "0.6.1",
+        fetchImpl: makeFetch("0.6.2"),
+        execSyncFn: fakeExec,
+      },
+    )
+    assert.equal(gitExit, 0)
+    assert.equal(executed.length, 0)
+
+    // 5. Global install runs detected package manager AND syncs managed skills when installed.
+    installSkillTo(join(fakeHome, ".agents", "skills", "bypane", "SKILL.md"))
+    const globalExit = await runUpdateCommand(
+      {},
+      {
+        overrideHome: fakeHome,
+        scriptPath: "/home/u/.bun/install/global/node_modules/@bypane/cli/dist/cli.js",
+        currentVersion: "0.6.1",
+        fetchImpl: makeFetch("0.6.2"),
+        execSyncFn: fakeExec,
+      },
+    )
+    assert.equal(globalExit, 0)
+    assert.equal(executed.length, 2)
+    assert.deepEqual(executed[0], { cmd: "bun", args: ["add", "-g", "@bypane/cli@latest"] })
+    assert.deepEqual(executed[1], { cmd: "bypane", args: ["skill", "setup"] })
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
+
+  // 6. TUI footer renders update badge at bottom without stealing rows (full on wide pane, compact on narrow pane).
+  const store = new WorkspaceStore("test-update-badge")
+  store.present({ id: "doc", kind: "markdown", title: "Plan", content: "# Hello" })
+  store.setUpdateNotice({ current: "0.6.1", latest: "0.6.2", command: "bypane update" })
+  const ui = createBypaneUi(store, "/tmp/test.sock")
+
+  const wide = createTestApp({ columns: 90, rows: 16, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const wideFooter = wide.screen()[15] ?? ""
+  assert.ok(wideFooter.includes("↑ 0.6.2 · bypane update"), `Expected full update badge in wide footer, got: ${wideFooter}`)
+
+  const narrow = createTestApp({ columns: 44, rows: 16, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const narrowFooter = narrow.screen()[15] ?? ""
+  assert.ok(narrowFooter.includes("↑ 0.6.2"), `Expected compact update badge in narrow footer, got: ${narrowFooter}`)
 })

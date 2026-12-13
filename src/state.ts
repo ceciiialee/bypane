@@ -232,6 +232,7 @@ export class WorkspaceStore {
   surfaces: Surface[] = []
   activeId = ""
   toast: { text: string; tone: "info" | "success" | "error"; until: number } | null = null
+  updateNotice: { current: string; latest: string; command: string } | null = null
   private idCounter = 1
   private requestCounter = 1
   private listeners = new Set<() => void>()
@@ -256,6 +257,11 @@ export class WorkspaceStore {
 
   setToast(text: string, tone: "info" | "success" | "error" = "info", durationMs = 2800): void {
     this.toast = { text, tone, until: Date.now() + durationMs }
+    this.notify()
+  }
+
+  setUpdateNotice(notice: { current: string; latest: string; command: string } | null): void {
+    this.updateNotice = notice
     this.notify()
   }
 

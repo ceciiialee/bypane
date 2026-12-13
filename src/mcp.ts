@@ -11,6 +11,7 @@ import { loadConfig, saveConfig } from "./config.ts"
 import { sendIpc, socketPathFor } from "./ipc.ts"
 import { detectCallerOrigin, inspectSessionDiagnostics } from "./multiplexer.ts"
 import type { IpcRequest, PresentAppInput, PresentAskInput, PresentInput, PresentUiInput, UiNode } from "./types.ts"
+import { getCachedUpdateInfo, readCurrentVersion } from "./update.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
@@ -19,9 +20,9 @@ function readPackageVersion(): string {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
       version?: string
     }
-    return typeof pkg.version === "string" ? pkg.version : "0.6.1"
+    return typeof pkg.version === "string" ? pkg.version : "0.6.2"
   } catch {
-    return "0.6.1"
+    return "0.6.2"
   }
 }
 
@@ -567,6 +568,10 @@ export async function handleMcpToolCall(
     const diag = inspectSessionDiagnostics(session)
     const sockPath = socketPathFor(session)
     const socketExists = existsSync(sockPath)
+    const cachedUpdate = getCachedUpdateInfo()
+    const updateExtra = cachedUpdate?.updateAvailable
+      ? { updateAvailable: { current: cachedUpdate.current, latest: cachedUpdate.latest, command: cachedUpdate.command } }
+      : {}
     if (!socketExists) {
       return {
         text: JSON.stringify(
@@ -574,7 +579,14 @@ export async function handleMcpToolCall(
             session,
             running: false,
             surfaces: [],
-            diagnostics: { ...diag, socketPath: sockPath, socketExists: false, connected: false },
+            diagnostics: {
+              version: readCurrentVersion(),
+              ...diag,
+              socketPath: sockPath,
+              socketExists: false,
+              connected: false,
+              ...updateExtra,
+            },
           },
           null,
           2,
@@ -593,7 +605,14 @@ export async function handleMcpToolCall(
           {
             ...data,
             running: true,
-            diagnostics: { ...diag, socketPath: sockPath, socketExists: true, connected: true },
+            diagnostics: {
+              version: readCurrentVersion(),
+              ...diag,
+              socketPath: sockPath,
+              socketExists: true,
+              connected: true,
+              ...updateExtra,
+            },
           },
           null,
           2,
@@ -608,7 +627,14 @@ export async function handleMcpToolCall(
             running: false,
             surfaces: [],
             error: (err as Error).message,
-            diagnostics: { ...diag, socketPath: sockPath, socketExists, connected: false },
+            diagnostics: {
+              version: readCurrentVersion(),
+              ...diag,
+              socketPath: sockPath,
+              socketExists,
+              connected: false,
+              ...updateExtra,
+            },
           },
           null,
           2,

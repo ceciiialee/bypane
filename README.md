@@ -258,10 +258,12 @@ bypane activity "Switched Herdr resize math" --kind note --detail "Uses (100 - s
 # Read current tab state (checked items, notes, selected row, UI/app state)
 bypane state
 
-# Manage installed agent skills, MCP registrations, and Activity Log hooks
+# Manage installed agent skills, MCP registrations, Activity Log hooks, diagnostics, and updates
 bypane skill setup | status | show | remove
 bypane mcp setup | status | remove
 bypane hooks setup | status | remove | auto-open <on|off>
+bypane status [--json]
+bypane update [--check | --global | --disable | --enable]
 ```
 
 ### MCP Server

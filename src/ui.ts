@@ -1417,7 +1417,23 @@ export function createBypaneUi(
         }
       }
     }
-    text(frame, rect.x + 1, barY, truncate(hints.join(" · "), rect.columns - 2), frame.theme.muted, rect)
+    const innerWidth = Math.max(0, rect.columns - 2)
+    let badge = ""
+    if (store.updateNotice) {
+      const fullBadge = `↑ ${store.updateNotice.latest} · ${store.updateNotice.command}`
+      const compactBadge = `↑ ${store.updateNotice.latest}`
+      if (widthOf(fullBadge) + 26 <= innerWidth) {
+        badge = fullBadge
+      } else if (widthOf(compactBadge) + 18 <= innerWidth) {
+        badge = compactBadge
+      }
+    }
+    const badgeWidth = badge ? widthOf(badge) : 0
+    const hintBudget = badge ? Math.max(8, innerWidth - badgeWidth - 2) : innerWidth
+    text(frame, rect.x + 1, barY, truncate(hints.join(" · "), hintBudget), frame.theme.muted, rect)
+    if (badge) {
+      text(frame, rect.x + rect.columns - badgeWidth - 1, barY, badge, frame.theme.primary, rect)
+    }
   }
 
   function drawOverlays(frame: Frame) {

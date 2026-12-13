@@ -22,6 +22,7 @@ import { serveMcpStdio } from "./mcp.ts"
 import { detectCallerOrigin, inspectSessionDiagnostics, resolveSessionKey } from "./multiplexer.ts"
 import { runHooksSubcommand, runMcpSubcommand, runSetupWizard, runSkillSubcommand } from "./setup.ts"
 import { WorkspaceStore } from "./state.ts"
+import { checkForUpdate, getCachedUpdateInfo, readCurrentVersion, runUpdateCommand } from "./update.ts"
 import type {
   AskMode,
   ChartSeriesDef,
@@ -56,10 +57,12 @@ Usage:
   bypane app [file.ts] [--code <ts>] [flags]     Run a custom tui-sdk app (--timeout <ms>)
   bypane list | state [id] | close [id] | demo   Inspect or manage active workspace
   bypane status | doctor [--json]                Show resolved host, session, socket, and origin status
+  bypane update [--check] [--global]             Check for updates or upgrade @bypane/cli (+ sync skills)
 
 Global flags:
   --session, -s <name>   Override workspace session key (default: phux session, Herdr/Rex/tmux window, Ghostty tab, or cwd hash)
   --no-dock              Do not auto-split a phux/Herdr/Rex/tmux/Ghostty pane when bypane isn't running
+  --version, -v          Show installed bypane version
   --help, -h             Show this help
 `
 
@@ -101,6 +104,7 @@ function parseArgv(argv: string[]): ParsedArgs {
         const isBoolFlag =
           key === "demo" ||
           key === "help" ||
+          key === "version" ||
           key === "yes" ||
           key === "force" ||
           key === "append" ||
@@ -113,6 +117,14 @@ function parseArgv(argv: string[]): ParsedArgs {
           key === "open" ||
           key === "dock" ||
           key === "reset" ||
+          key === "reset-checklist" ||
+          key === "check" ||
+          key === "global" ||
+          key === "enable" ||
+          key === "disable" ||
+          key === "on" ||
+          key === "off" ||
+          key === "json" ||
           key === "raw"
         if (!isBoolFlag && next !== undefined && !next.startsWith("-")) {
           setFlag(key, next)
@@ -127,6 +139,7 @@ function parseArgv(argv: string[]): ParsedArgs {
         s: "session",
         t: "title",
         h: "help",
+        v: "version",
         y: "yes",
         m: "mode",
         p: "prompt",
@@ -135,7 +148,7 @@ function parseArgv(argv: string[]): ParsedArgs {
       }
       const key = map[short] ?? short
       const next = argv[i + 1]
-      if (key !== "help" && key !== "yes" && next !== undefined && !next.startsWith("-")) {
+      if (key !== "help" && key !== "yes" && key !== "version" && next !== undefined && !next.startsWith("-")) {
         setFlag(key, next)
         i++
       } else {
@@ -168,6 +181,7 @@ function parseArgv(argv: string[]): ParsedArgs {
     "snapshot",
     "status",
     "doctor",
+    "update",
     "demo",
     "help",
   ])
@@ -726,6 +740,19 @@ async function runTuiMode(
     ),
   )
 
+  const applyUpdateInfo = (info: { current: string; latest: string; updateAvailable: boolean; command: string } | null) => {
+    if (!info || !info.updateAvailable) return
+    const alreadyShown = store.updateNotice?.latest === info.latest
+    store.setUpdateNotice({ current: info.current, latest: info.latest, command: info.command })
+    if (!alreadyShown && !store.toast) {
+      store.setToast(`Update available: ${info.current} → ${info.latest} · run \`${info.command}\``, "info", 6500)
+    }
+  }
+  applyUpdateInfo(getCachedUpdateInfo())
+  void checkForUpdate()
+    .then((info) => applyUpdateInfo(info))
+    .catch(() => {})
+
   const code = await app.done()
   clearInterval(toastTimer)
   unsub()
@@ -736,8 +763,18 @@ async function runTuiMode(
 
 async function main(): Promise<void> {
   const parsed = parseArgv(process.argv.slice(2))
+  if (parsed.flags.version || parsed.flags.v) {
+    process.stdout.write(`${readCurrentVersion()}\n`)
+    return
+  }
   if (parsed.flags.help || parsed.command === "help") {
     process.stdout.write(HELP_TEXT)
+    return
+  }
+
+  if (parsed.command === "update") {
+    const code = await runUpdateCommand(parsed.flags)
+    if (code !== 0) process.exit(code)
     return
   }
 
@@ -1353,19 +1390,24 @@ async function main(): Promise<void> {
         pingError = (err as Error).message
       }
     }
+    const cachedUpdate = getCachedUpdateInfo()
     const report = {
+      version: readCurrentVersion(),
       ...diag,
       socketPath: sockPath,
       socketExists,
       connected,
       ...(connected ? { surfaces: surfaceCount } : {}),
       ...(pingError ? { pingError } : {}),
+      ...(cachedUpdate?.updateAvailable
+        ? { updateAvailable: { current: cachedUpdate.current, latest: cachedUpdate.latest, command: cachedUpdate.command } }
+        : {}),
     }
     if (parsed.flags.json) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
       return
     }
-    process.stdout.write(`bypane status\n`)
+    process.stdout.write(`bypane status (v${report.version})\n`)
     process.stdout.write(`  host:         ${report.host}\n`)
     process.stdout.write(`  session:      ${report.session} (source: ${report.sessionSource})\n`)
     if (report.overrideActive) {
@@ -1381,6 +1423,11 @@ async function main(): Promise<void> {
     process.stdout.write(
       `  origin pane:  ${report.origin.mux}${report.origin.paneId ? ` (${report.origin.paneId})` : ""} — ${report.origin.live === true ? "live" : report.origin.live === false ? "unavailable" : "n/a"}\n`,
     )
+    if (cachedUpdate?.updateAvailable) {
+      process.stdout.write(
+        `  update:       ${cachedUpdate.current} → ${cachedUpdate.latest} (run \`${cachedUpdate.command}\`)\n`,
+      )
+    }
     for (const w of report.warnings) {
       process.stdout.write(`  warning:      ${w}\n`)
     }
