@@ -355,6 +355,7 @@ interface ManagedSession {
   session: TuiSession
   unsubscribe: () => void
   closedHandled: boolean
+  renderedOpenModal?: boolean
 }
 
 function bindingHasHumanAction(binding: ActionBinding | ActionBinding[] | undefined): boolean {
@@ -568,11 +569,19 @@ export class UiSessionManager {
     return this.sessions.get(surfaceId)?.session
   }
 
+  recordRenderedModal(surfaceId: string, open: boolean): void {
+    const entry = this.sessions.get(surfaceId)
+    if (entry) {
+      entry.renderedOpenModal = open
+    }
+  }
+
   hasOpenModal(surfaceId: string): boolean {
     const entry = this.sessions.get(surfaceId)
     if (!entry) return false
     const { session } = entry
     if (session.pendingConfirmation !== null) return true
+    if (entry.renderedOpenModal !== undefined) return entry.renderedOpenModal
     const spec = session.spec
     if (!spec || !isRecord(spec.elements)) return false
     for (const el of Object.values(spec.elements)) {
@@ -734,7 +743,9 @@ export function drawUiSurface(
   if (mainArea && mainArea.rows > 0 && mainArea.columns > 0) {
     const padded = mainArea.columns >= 6 && mainArea.rows >= 3 ? inset(mainArea, [0, 1]) : mainArea
     const subFrame = createSubRectFrame(frame, padded)
+    const trapsBefore = frame.traps.length
     renderSession(subFrame, session, bypaneComponentRegistry)
+    deps.sessionManager.recordRenderedModal(surface.id, frame.traps.length > trapsBefore)
   }
 
   if (notesArea && notesArea.rows > 0) {
