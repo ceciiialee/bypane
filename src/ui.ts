@@ -1,6 +1,7 @@
 import {
   center,
   CheckboxGroup,
+  type Color,
   createCanvas,
   createChart,
   createFilter,
@@ -67,23 +68,12 @@ import type {
   SurfaceNote,
   TableSurface,
 } from "./types.ts"
-import { drawUiSurface, uiFooterHints } from "./ui-surface.ts"
+import { drawUiSurface, uiFooterHints, UiSessionManager } from "./ui-surface.ts"
 
-const SERIES_COLORS = ["#7aa2ff", "#5fd787", "#f5a623", "#ff7a90", "#bb9af7", "#7dcfff"] as const
+const SERIES_COLORS: readonly Color[] = [6, 2, 3, 1, 5, 4]
 
 export const bypaneTheme: Theme = {
   ...defaultTheme,
-  primary: { fg: "#7aa2ff", bold: true },
-  success: { fg: "#5fd787", bold: true },
-  destructive: { fg: "#ff7a90", bold: true },
-  muted: { fg: "#8b93a6" },
-  heading: { fg: "#e6edf7", bold: true },
-  border: { fg: "#465066" },
-  code: { fg: "#7dcfff" },
-  link: { fg: "#7aa2ff", underline: true },
-  match: { fg: "#10141c", bg: "#f5a623", bold: true },
-  selected: { fg: "#5fd787", bold: true },
-  highlight: { fg: "#0e131d", bg: "#7aa2ff", bold: true },
 }
 
 export interface BypaneUiHooks {
@@ -312,8 +302,40 @@ export function createBypaneUi(
     },
   })
 
+  const uiSessions = new UiSessionManager(store, {
+    onUiSubmit: (surface) => {
+      if (lastFrame && (surface.origin?.paneId || hooks.onSendFeedback)) {
+        triggerSendFeedback(lastFrame, surface)
+      }
+    },
+    onUiSend: (surface, message) => {
+      if (!lastFrame) return
+      const base = formatFeedbackSummary(surface)
+      const payload = message && message.trim() ? `${base}\n${message.trim()}` : base
+      const res = hooks.onSendFeedback
+        ? hooks.onSendFeedback(surface, payload)
+        : sendToOriginPane(surface.origin, payload)
+      if (res.ok) {
+        const now = Date.now()
+        for (const n of surface.notes) {
+          if (n.sentAt === undefined) n.sentAt = now
+        }
+        store.setToast(`Sent update via ${res.via}`, "success")
+      } else {
+        lastFrame.copy(payload)
+        store.setToast("Copied update to clipboard (no mux origin pane)", "info")
+      }
+    },
+    onRedraw: () => {
+      store.notify()
+    },
+  })
+
+  uiSessions.reconcileAll()
+
   const unsubscribeStore = store.subscribe(() => {
     appHost.reconcile(store.activeSurface()?.id ?? "")
+    uiSessions.reconcileAll()
   })
 
   function getMarkdown(frame: Frame) {
@@ -682,17 +704,17 @@ export function createBypaneUi(
                 const isHi = hiStart > 0 && lineNum >= hiStart && lineNum <= hiEnd
                 const y = vp.rect.y + row
                 if (isHi) {
-                  paint(frame, { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }, { bg: "#1c2840" })
+                  paint(frame, { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }, { inverse: true })
                 }
                 const numStr = `${String(lineNum).padStart(gutterW - 2, " ")} ${isHi ? "▎" : "│"}`
-                text(frame, vp.rect.x, y, numStr, isHi ? frame.theme.primary : frame.theme.muted, vp.rect)
+                text(frame, vp.rect.x, y, numStr, isHi ? { ...frame.theme.primary, inverse: true } : frame.theme.muted, vp.rect)
                 const lineText = rawLines[offset + row] ?? ""
                 text(
                   frame,
                   vp.rect.x + gutterW + 1,
                   y,
                   lineText,
-                  isHi ? { fg: "#e6edf7", bg: "#1c2840" } : 0,
+                  isHi ? { inverse: true } : 0,
                   vp.rect,
                 )
               }
@@ -880,7 +902,7 @@ export function createBypaneUi(
         const last = valid.length ? valid[valid.length - 1]! : 0
         const unit = surface.unit ? ` ${surface.unit}` : ""
         const y = legendArea.y + i
-        const x1 = text(frame, legendArea.x + 1, y, `● ${s.name}`, { fg: color as `#${string}`, bold: true }, legendArea)
+        const x1 = text(frame, legendArea.x + 1, y, `● ${s.name}`, { fg: color as Color, bold: true }, legendArea)
         const stats = `  last ${last.toFixed(2)}${unit}  ·  min ${min.toFixed(2)}  ·  max ${max.toFixed(2)}  (${valid.length} pts)`
         text(frame, x1, y, truncate(stats, Math.max(0, legendArea.x + legendArea.columns - x1)), frame.theme.muted, legendArea)
       }
@@ -892,7 +914,7 @@ export function createBypaneUi(
       chart.draw(frame, inset(chartArea, [0, 1]), {
         series: surface.series.map((s, i) => ({
           values: s.values,
-          style: { fg: (s.color || SERIES_COLORS[i % SERIES_COLORS.length]!) as `#${string}` },
+          style: { fg: (s.color || SERIES_COLORS[i % SERIES_COLORS.length]!) as Color },
         })),
         min: surface.min,
         max: surface.max,
@@ -902,7 +924,7 @@ export function createBypaneUi(
 
     if (sparkRow && sparkRow.rows >= 1 && surface.series[0]) {
       drawSparkline(frame, inset(sparkRow, [0, 1]), surface.series[0].values, {
-        style: { fg: (surface.series[0].color || SERIES_COLORS[0]) as `#${string}` },
+        style: { fg: (surface.series[0].color || SERIES_COLORS[0]) as Color },
       })
     }
 
@@ -1012,10 +1034,12 @@ export function createBypaneUi(
           : "× CANCELLED"
     const badgeStyle: StyleInput =
       surface.answer.status === "pending"
-        ? { fg: surface.callerLost ? "#98a4bc" : "#f5a623", bold: true }
+        ? surface.callerLost
+          ? { ...frame.theme.muted, bold: true }
+          : { fg: 3, bold: true }
         : surface.answer.status === "submitted"
           ? isSavedLocally
-            ? { fg: "#f5a623", bold: true }
+            ? { fg: 3, bold: true }
             : frame.theme.success
           : frame.theme.destructive
 
@@ -1165,10 +1189,10 @@ export function createBypaneUi(
       if (sub.status === "pending") {
         if (surface.callerLost) {
           const label = surface.callerLostReason === "timeout" ? "○ CALLER TIMED OUT" : "○ CALLER DISCONNECTED"
-          const x1 = text(frame, statusRow.x + 1, statusRow.y, label, { fg: "#f5a623", bold: true }, statusRow)
+          const x1 = text(frame, statusRow.x + 1, statusRow.y, label, { fg: 3, bold: true }, statusRow)
           text(frame, x1 + 2, statusRow.y, "Submit saves locally ('s' send, 'y' copy)", frame.theme.muted, statusRow)
         } else {
-          text(frame, statusRow.x + 1, statusRow.y, "● ACTION REQUIRED", { fg: "#f5a623", bold: true }, statusRow)
+          text(frame, statusRow.x + 1, statusRow.y, "● ACTION REQUIRED", { fg: 3, bold: true }, statusRow)
           text(
             frame,
             statusRow.x + 20,
@@ -1186,7 +1210,7 @@ export function createBypaneUi(
           statusRow.x + 1,
           statusRow.y,
           badge,
-          savedLocally ? { fg: "#f5a623", bold: true } : frame.theme.success,
+          savedLocally ? { fg: 3, bold: true } : frame.theme.success,
           statusRow,
         )
         text(
@@ -1406,7 +1430,7 @@ export function createBypaneUi(
         if (active.kind === "file" || active.kind === "image") hints.push("o open")
         if (active.kind === "markdown" && active.checklist.length > 0) hints.push("Tab checks")
         if (active.kind === "markdown" || (active.kind === "file" && !active.binary)) hints.push("drag select")
-        if (active.kind === "ui") hints.push(...uiFooterHints(active.root))
+        if (active.kind === "ui") hints.push(...uiFooterHints(active.spec))
         if (active.kind === "app" && active.hints && active.hints.length > 0) hints.push(...active.hints)
         if (active.kind === "app" && active.captureKeys) {
           hints.push("Ctrl+E note", "Ctrl+S send", "Ctrl+W close", "?")
@@ -1558,6 +1582,7 @@ export function createBypaneUi(
     lastFrame = frame
     const active = store.activeSurface()
     appHost.reconcile(active?.id ?? "")
+    uiSessions.reconcileAll()
     const headerRows = store.surfaces.length > 0 ? 3 : 2
     const footerRows = active?.origin?.mux === "phux" && frame.rect.rows >= 14 && frame.rect.columns >= 20 ? 4 : 2
     const [headerRect, bodyRect, footerRect] = split(frame.rect, "rows", [headerRows, -1, footerRows])
@@ -1583,16 +1608,9 @@ export function createBypaneUi(
       } else if (active.kind === "ask") {
         drawAskSurface(frame, bodyRect, active)
       } else if (active.kind === "ui") {
-        drawUiSurface(frame, bodyRect, active, store, {
-          charts: chartCache,
-          canvases: canvasCache,
-          getMarkdown,
+        drawUiSurface(frame, bodyRect, active, {
+          sessionManager: uiSessions,
           drawNotesStrip,
-          onUiSubmit: (f, surface) => {
-            if (surface.origin?.paneId || hooks.onSendFeedback) {
-              triggerSendFeedback(f, surface)
-            }
-          },
         })
       } else if (active.kind === "app") {
         drawAppSurface(frame, bodyRect, active)
@@ -1608,7 +1626,16 @@ export function createBypaneUi(
       }
     }
 
-    if (headerRect) drawTabsBar(frame, headerRect)
+    if (headerRect) {
+      const uiModalOpen = Boolean(active?.kind === "ui" && uiSessions.hasOpenModal(active.id))
+      if (uiModalOpen) {
+        const trappedFocusables = [...frame.focusables]
+        drawTabsBar(frame, headerRect)
+        frame.focusables = trappedFocusables
+      } else {
+        drawTabsBar(frame, headerRect)
+      }
+    }
     if (footerRect) drawFooter(frame, footerRect, active)
     drawOverlays(frame)
   }
@@ -1683,9 +1710,14 @@ export function createBypaneUi(
         store.cancelAsk(active.id)
         return true
       }
-      if (active && active.kind === "ui" && active.submission.status === "pending") {
-        store.cancelUi(active.id)
-        return true
+      if (active && active.kind === "ui") {
+        if (uiSessions.hasOpenModal(active.id)) {
+          return false
+        }
+        if (active.submission.status === "pending") {
+          store.cancelUi(active.id)
+          return true
+        }
       }
       if (active && active.kind === "app" && active.submission.status === "pending") {
         store.cancelApp(active.id)
@@ -1722,6 +1754,10 @@ export function createBypaneUi(
     }
 
     if (key.name !== "char" || key.ctrl || key.alt) {
+      return false
+    }
+
+    if (active?.kind === "ui" && uiSessions.hasOpenModal(active.id)) {
       return false
     }
 
@@ -1838,11 +1874,14 @@ export function createBypaneUi(
     if (step.ref.startsWith("ui-submit-")) {
       return step.action === "focus"
     }
+    const active = store.activeSurface()
+    if (active?.kind === "ui" && uiSessions.isHumanOnlyRef(active.id, step.ref)) {
+      return step.action === "focus"
+    }
     if (step.ref.startsWith("note-") || step.component === "dialog") {
       return false
     }
     // Also block untargeted key presses/typing while a pending ask, ui, or app gate is active.
-    const active = store.activeSurface()
     if (
       active?.kind === "app" &&
       active.submission.status === "pending" &&
@@ -1853,7 +1892,9 @@ export function createBypaneUi(
     if (
       !step.ref &&
       ((active?.kind === "ask" && active.answer.status === "pending") ||
-        (active?.kind === "ui" && active.submission.status === "pending"))
+        (active?.kind === "ui" &&
+          (active.submission.status === "pending" ||
+            Boolean(lastFrame?.focused && uiSessions.isHumanOnlyRef(active.id, lastFrame.focused)))))
     ) {
       return false
     }
@@ -1862,6 +1903,7 @@ export function createBypaneUi(
 
   function dispose() {
     unsubscribeStore()
+    uiSessions.disposeAll()
     appHost.disposeAll()
   }
 

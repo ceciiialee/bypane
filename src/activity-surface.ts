@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { basename, resolve } from "node:path"
 import {
+  type Color,
   type Frame,
   Input,
   inset,
@@ -30,9 +31,7 @@ import {
 import type { WorkspaceStore } from "./state.ts"
 import type { ActivitySurface } from "./types.ts"
 
-const LANE_COLORS = ["#7aa2ff", "#bb9af7", "#7dcfff", "#f5a623", "#5fd787"] as const
-const HIGHLIGHT_BG = "#1b2436"
-const MODE_PILL_BG = "#22304a"
+const LANE_COLORS: readonly Color[] = [6, 5, 4, 3, 2]
 
 export interface ActivityDisplayEntry {
   id: string
@@ -56,33 +55,38 @@ export interface ActivityRenderContext {
   rule: (frame: Frame, y: number, rect: Rect) => void
 }
 
-function laneColor(lane: number): `#${string}` {
+function laneColor(lane: number): Color {
   return LANE_COLORS[lane % LANE_COLORS.length]!
 }
 
-function artifactToneStyle(tone: ActivityArtifact["tone"], bg?: `#${string}`): StyleInput {
-  let fg: `#${string}`
+function hilite(style: StyleInput, inverse?: boolean): StyleInput {
+  if (!inverse) return style
+  return typeof style === "number" ? { inverse: true } : { ...style, inverse: true }
+}
+
+function artifactToneStyle(tone: ActivityArtifact["tone"], inverse?: boolean): StyleInput {
+  let base: StyleInput
   switch (tone) {
     case "success":
-      fg = "#5fd787"
+      base = { fg: 2 }
       break
     case "error":
-      fg = "#ff7a90"
+      base = { fg: 1 }
       break
     case "warn":
-      fg = "#f5a623"
+      base = { fg: 3 }
       break
     case "primary":
-      fg = "#7dcfff"
+      base = { fg: 6 }
       break
     case "muted":
-      fg = "#8b93a6"
+      base = { dim: true }
       break
     default:
-      fg = "#c4d0e6"
+      base = {}
       break
   }
-  return bg ? { fg, bg } : { fg }
+  return hilite(base, inverse)
 }
 
 function matchesQuery(q: string, ...parts: (string | undefined)[]): boolean {
@@ -421,7 +425,7 @@ export function drawActivitySurface(
       const pill = isActive ? ` ${m.label} ` : ` ${m.label} `
       const w = widthOf(pill)
       const style: StyleInput = isActive
-        ? { fg: "#e6edf7", bg: MODE_PILL_BG, bold: true }
+        ? frame.theme.highlight
         : frame.theme.muted
       text(frame, x, subBar.y, pill, style, subBar)
       if (frame.mouse && x + w <= subBar.x + subBar.columns) {
@@ -461,13 +465,13 @@ export function drawActivitySurface(
         if (i > 0) cursor = text(frame, cursor, subBar.y, " · ", frame.theme.border, subBar)
         const part = rightParts[i]!
         const style: StyleInput = part.startsWith("◎")
-          ? { fg: "#f5a623", bold: true }
+          ? { fg: 3, bold: true }
           : part.startsWith("✕")
             ? frame.theme.destructive
             : part.startsWith("+")
               ? frame.theme.success
               : part.startsWith("hooks")
-                ? { fg: "#7dcfff" }
+                ? frame.theme.code
                 : frame.theme.muted
         cursor = text(frame, cursor, subBar.y, part, style, subBar)
       }
@@ -643,23 +647,22 @@ export function drawActivitySurface(
             const entry = entries[offset + rowIdx]!
             const y = vp.rect.y + rowIdx
             const isHighlighted = entry.selectable && entry.id === surface.highlightedId
-            const rowBg: `#${string}` | undefined = isHighlighted ? HIGHLIGHT_BG : undefined
 
             if (isHighlighted) {
-              paint(frame, { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }, { bg: HIGHLIGHT_BG })
+              paint(frame, { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }, { inverse: true })
             }
 
             if (entry.entryType === "file" && entry.file) {
-              drawFileEntryRow(frame, vp.rect, y, entry.file, isHighlighted, rowBg)
+              drawFileEntryRow(frame, vp.rect, y, entry.file, isHighlighted)
             } else if (entry.entryType === "spacer") {
               drawSpacerRow(frame, vp.rect, y, entry.activeLanes)
             } else if (entry.entryType === "phase" && entry.row) {
               drawPhaseHeaderRow(frame, vp.rect, y, entry.row)
             } else if (entry.entryType === "rail" && entry.row) {
               const isExpanded = surface.expandedIds.includes(entry.row.id)
-              drawRailRow(frame, vp.rect, y, entry.row, isExpanded, isHighlighted, rowBg)
+              drawRailRow(frame, vp.rect, y, entry.row, isExpanded, isHighlighted)
             } else if (entry.entryType === "child" && entry.child) {
-              drawChildRow(frame, vp.rect, y, entry, isHighlighted, rowBg)
+              drawChildRow(frame, vp.rect, y, entry, isHighlighted)
             } else if (entry.entryType === "detail" && entry.detailLine !== undefined) {
               drawDetailRow(frame, vp.rect, y, entry)
             }
@@ -706,20 +709,20 @@ export function drawActivitySurface(
   }
 }
 
-function phaseDotColor(phase: string): `#${string}` {
+function phaseDotColor(phase: string): Color {
   switch (phase.trim().toUpperCase()) {
     case "EXPLORE":
     case "PLAN":
-      return "#7dcfff"
+      return 6
     case "VERIFY":
     case "TEST":
-      return "#5fd787"
+      return 2
     case "FIX":
-      return "#f5a623"
+      return 3
     case "SHIP":
-      return "#bb9af7"
+      return 5
     default:
-      return "#7aa2ff"
+      return 4
   }
 }
 
@@ -733,7 +736,7 @@ function drawRailPrefix(
   nodeGlyph: string,
   nodeStyle: StyleInput,
   railCols: number,
-  bg?: `#${string}`,
+  inverse?: boolean,
 ): number {
   const activeSet = new Set(activeLanes)
   const lanesCount = Math.max(1, Math.floor(railCols / 2))
@@ -744,16 +747,16 @@ function drawRailPrefix(
     const bColor = laneColor(lane)
     for (let l = 0; l < lanesCount; l++) {
       if (l === 0) {
-        text(frame, x, y, "├─", bg ? { fg: bColor, bg } : { fg: bColor }, rect)
+        text(frame, x, y, "├─", hilite({ fg: bColor }, inverse), rect)
       } else if (l < lane) {
         const ch = activeSet.has(l) ? "┼─" : "──"
-        text(frame, x, y, ch, bg ? { fg: bColor, bg } : { fg: bColor }, rect)
+        text(frame, x, y, ch, hilite({ fg: bColor }, inverse), rect)
       } else if (l === lane) {
-        text(frame, x, y, "╮ ", bg ? { fg: bColor, bg, bold: true } : { fg: bColor, bold: true }, rect)
+        text(frame, x, y, "╮ ", hilite({ fg: bColor, bold: true }, inverse), rect)
       } else if (activeSet.has(l)) {
-        text(frame, x, y, "│ ", bg ? { fg: laneColor(l), bg } : { fg: laneColor(l) }, rect)
+        text(frame, x, y, "│ ", hilite({ fg: laneColor(l) }, inverse), rect)
       } else {
-        text(frame, x, y, "  ", bg ? { bg } : 0, rect)
+        text(frame, x, y, "  ", hilite({}, inverse), rect)
       }
       x += 2
     }
@@ -765,16 +768,16 @@ function drawRailPrefix(
     const bColor = laneColor(lane)
     for (let l = 0; l < lanesCount; l++) {
       if (l === 0) {
-        text(frame, x, y, "├─", bg ? { fg: bColor, bg } : { fg: bColor }, rect)
+        text(frame, x, y, "├─", hilite({ fg: bColor }, inverse), rect)
       } else if (l < lane) {
         const ch = activeSet.has(l) ? "┼─" : "──"
-        text(frame, x, y, ch, bg ? { fg: bColor, bg } : { fg: bColor }, rect)
+        text(frame, x, y, ch, hilite({ fg: bColor }, inverse), rect)
       } else if (l === lane) {
-        text(frame, x, y, "╯ ", bg ? { fg: bColor, bg, bold: true } : { fg: bColor, bold: true }, rect)
+        text(frame, x, y, "╯ ", hilite({ fg: bColor, bold: true }, inverse), rect)
       } else if (activeSet.has(l)) {
-        text(frame, x, y, "│ ", bg ? { fg: laneColor(l), bg } : { fg: laneColor(l) }, rect)
+        text(frame, x, y, "│ ", hilite({ fg: laneColor(l) }, inverse), rect)
       } else {
-        text(frame, x, y, "  ", bg ? { bg } : 0, rect)
+        text(frame, x, y, "  ", hilite({}, inverse), rect)
       }
       x += 2
     }
@@ -785,10 +788,10 @@ function drawRailPrefix(
     if (rowType === "phase" && l === 0) {
       text(frame, x, y, `${nodeGlyph} `, nodeStyle, rect)
     } else if (activeSet.has(l) || l === 0) {
-      const col = l === 0 ? (rowType === "spacer" ? "#3b455d" : "#505d7a") : laneColor(l)
-      text(frame, x, y, "│ ", bg ? { fg: col as `#${string}`, bg } : { fg: col as `#${string}` }, rect)
+      const base: StyleInput = l === 0 ? { dim: true } : { fg: laneColor(l) }
+      text(frame, x, y, "│ ", hilite(base, inverse), rect)
     } else {
-      text(frame, x, y, "  ", bg ? { bg } : 0, rect)
+      text(frame, x, y, "  ", hilite({}, inverse), rect)
     }
     x += 2
   }
@@ -820,36 +823,36 @@ function drawPhaseHeaderRow(frame: Frame, rect: Rect, y: number, row: ActivityRa
   const clock = formatClock(row.ts)
   const clockW = widthOf(clock)
   const maxLabelW = Math.max(8, rect.x + rect.columns - x - clockW - 2)
-  text(frame, x, y, truncate(row.title, maxLabelW), { fg: "#e6edf7", bold: true }, rect)
+  text(frame, x, y, truncate(row.title, maxLabelW), { bold: true }, rect)
 
   if (rect.columns > clockW + 10) {
     text(frame, rect.x + rect.columns - clockW - 1, y, clock, frame.theme.muted, rect)
   }
 }
 
-function nodeAppearance(row: ActivityRailRow, bg?: `#${string}`): { glyph: string; style: StyleInput } {
+function nodeAppearance(row: ActivityRailRow, inverse?: boolean): { glyph: string; style: StyleInput } {
   if (row.status === "running") {
-    return { glyph: "◎", style: bg ? { fg: "#f5a623", bg, bold: true } : { fg: "#f5a623", bold: true } }
+    return { glyph: "◎", style: hilite({ fg: 3, bold: true }, inverse) }
   }
   if (row.status === "error" || row.kind === "error") {
-    return { glyph: "✕", style: bg ? { fg: "#ff7a90", bg, bold: true } : { fg: "#ff7a90", bold: true } }
+    return { glyph: "✕", style: hilite({ fg: 1, bold: true }, inverse) }
   }
   if (row.kind === "test" || row.kind === "git") {
-    return { glyph: "✓", style: bg ? { fg: "#5fd787", bg, bold: true } : { fg: "#5fd787", bold: true } }
+    return { glyph: "✓", style: hilite({ fg: 2, bold: true }, inverse) }
   }
   if (row.kind === "note") {
-    return { glyph: "▪", style: bg ? { fg: "#7dcfff", bg, bold: true } : { fg: "#7dcfff", bold: true } }
+    return { glyph: "▪", style: hilite({ fg: 6, bold: true }, inverse) }
   }
   if (row.kind === "edit" || row.kind === "milestone") {
-    const color = row.lane > 0 ? laneColor(row.lane) : "#7aa2ff"
-    return { glyph: "◆", style: bg ? { fg: color, bg, bold: true } : { fg: color, bold: true } }
+    const color: Color = row.lane > 0 ? laneColor(row.lane) : 4
+    return { glyph: "◆", style: hilite({ fg: color, bold: true }, inverse) }
   }
   if (row.kind === "subagent") {
     const color = laneColor(row.lane)
-    return { glyph: "●", style: bg ? { fg: color, bg, bold: true } : { fg: color, bold: true } }
+    return { glyph: "●", style: hilite({ fg: color, bold: true }, inverse) }
   }
-  const color = row.lane > 0 ? laneColor(row.lane) : "#8b93a6"
-  return { glyph: "◇", style: bg ? { fg: color, bg } : { fg: color } }
+  const base: StyleInput = row.lane > 0 ? { fg: laneColor(row.lane) } : { dim: true }
+  return { glyph: "◇", style: hilite(base, inverse) }
 }
 
 function drawRailRow(
@@ -859,19 +862,18 @@ function drawRailRow(
   row: ActivityRailRow,
   isExpanded: boolean,
   isHighlighted: boolean,
-  bg?: `#${string}`,
 ): void {
-  const { glyph, style } = nodeAppearance(row, bg)
+  const { glyph, style } = nodeAppearance(row, isHighlighted)
   const cols = rowRailCols(row.activeLanes, row.lane)
-  let x = drawRailPrefix(frame, rect, y, row.lane, row.activeLanes, row.rowType, glyph, style, cols, bg)
+  let x = drawRailPrefix(frame, rect, y, row.lane, row.activeLanes, row.rowType, glyph, style, cols, isHighlighted)
   const rightEdge = rect.x + rect.columns - 1
 
   // Compact single-column glyph: multi-item groups show a colored disclosure triangle (▸/▾) right
   // in the glyph slot so titles align crisply at col 4 with zero wasted horizontal holes.
   if (row.rowType === "branch_end") {
     const sym = row.status === "error" ? "✕ " : "✓ "
-    const symFg: `#${string}` = row.status === "error" ? "#ff7a90" : "#5fd787"
-    x = text(frame, x, y, sym, bg ? { fg: symFg, bg, bold: true } : { fg: symFg, bold: true }, rect)
+    const symFg: Color = row.status === "error" ? 1 : 2
+    x = text(frame, x, y, sym, hilite({ fg: symFg, bold: true }, isHighlighted), rect)
   } else if (row.children.length > 1) {
     const caret = isExpanded ? "▾ " : "▸ "
     x = text(frame, x, y, caret, style, rect)
@@ -883,21 +885,19 @@ function drawRailRow(
   let displayTitle = row.title
   if (row.rowType === "branch_start" && row.branchLabel) {
     const tag = "subagent · "
-    x = text(frame, x, y, tag, bg ? { fg: laneColor(row.lane), bg, bold: true } : { fg: laneColor(row.lane), bold: true }, rect)
+    x = text(frame, x, y, tag, hilite({ fg: laneColor(row.lane), bold: true }, isHighlighted), rect)
     displayTitle = row.branchLabel
   }
 
   // Primary row title
   const titleStyle: StyleInput =
     row.status === "error" || row.kind === "error"
-      ? bg
-        ? { fg: "#ff7a90", bg, bold: true }
-        : { fg: "#ff7a90", bold: true }
+      ? hilite({ fg: 1, bold: true }, isHighlighted)
       : isHighlighted
-        ? { fg: "#e6edf7", bg: bg!, bold: true }
+        ? { inverse: true, bold: true }
         : row.kind === "read" || row.kind === "command"
-          ? { fg: "#b4bfd4" }
-          : { fg: "#e6edf7" }
+          ? { dim: true }
+          : {}
 
   const actualChipsW = row.artifacts.reduce((acc, c) => acc + widthOf(`[${c.label}]`) + 1, 0)
   const chipsBudget =
@@ -909,16 +909,16 @@ function drawRailRow(
 
   // Subtitle diff delta (e.g. +94 -21 on "Updated 5 files")
   if (row.subtitle && x + widthOf(row.subtitle) + 2 < rightEdge) {
-    x = text(frame, x, y, " ", bg ? { bg } : 0, rect)
+    x = text(frame, x, y, " ", hilite({}, isHighlighted), rect)
     for (const part of row.subtitle.split(" ")) {
-      const fg: `#${string}` = part.startsWith("+") ? "#5fd787" : part.startsWith("-") ? "#ff7a90" : "#8b93a6"
-      x = text(frame, x, y, `${part} `, bg ? { fg, bg } : { fg }, rect)
+      const base: StyleInput = part.startsWith("+") ? { fg: 2 } : part.startsWith("-") ? { fg: 1 } : { dim: true }
+      x = text(frame, x, y, `${part} `, hilite(base, isHighlighted), rect)
     }
   }
 
   // Inline artifact chips (gracefully fit within remaining width)
   if (row.artifacts.length > 0 && x + 4 < rightEdge) {
-    x = text(frame, x, y, " ", bg ? { bg } : 0, rect)
+    x = text(frame, x, y, " ", hilite({}, isHighlighted), rect)
     for (let i = 0; i < row.artifacts.length; i++) {
       const chip = row.artifacts[i]!
       const chipText = `[${chip.label}]`
@@ -929,13 +929,13 @@ function drawRailRow(
         const remaining = row.artifacts.length - i
         const more = `+${remaining}`
         if (x + widthOf(more) <= rightEdge) {
-          text(frame, x, y, more, bg ? { fg: "#8b93a6", bg } : frame.theme.muted, rect)
+          text(frame, x, y, more, hilite(frame.theme.muted, isHighlighted), rect)
         }
         break
       }
-      x = text(frame, x, y, chipText, artifactToneStyle(chip.tone, bg), rect)
+      x = text(frame, x, y, chipText, artifactToneStyle(chip.tone, isHighlighted), rect)
       if (x + 1 < rightEdge) {
-        x = text(frame, x, y, " ", bg ? { bg } : 0, rect)
+        x = text(frame, x, y, " ", hilite({}, isHighlighted), rect)
       }
     }
   }
@@ -947,14 +947,13 @@ function drawChildRow(
   y: number,
   entry: ActivityDisplayEntry,
   isHighlighted: boolean,
-  bg?: `#${string}`,
 ): void {
   const child = entry.child!
   const cols = rowRailCols(entry.activeLanes, entry.lane)
-  let x = drawRailPrefix(frame, rect, y, entry.lane, entry.activeLanes, "child", "│", frame.theme.border, cols, bg)
-  x = text(frame, x, y, "  ", bg ? { bg } : 0, rect)
+  let x = drawRailPrefix(frame, rect, y, entry.lane, entry.activeLanes, "child", "│", frame.theme.border, cols, isHighlighted)
+  x = text(frame, x, y, "  ", hilite({}, isHighlighted), rect)
   const branchGlyph = entry.isLastChild ? "└─ " : "├─ "
-  x = text(frame, x, y, branchGlyph, bg ? { fg: "#505d7a", bg } : { fg: "#505d7a" }, rect)
+  x = text(frame, x, y, branchGlyph, hilite({ dim: true }, isHighlighted), rect)
 
   const rightEdge = rect.x + rect.columns - 1
   const delta = formatDiffDelta(child.added, child.removed)
@@ -964,20 +963,20 @@ function drawChildRow(
 
   const label = child.displayPath || child.title
   const labelStyle: StyleInput = isHighlighted
-    ? { fg: "#e6edf7", bg: bg!, bold: true }
+    ? { inverse: true, bold: true }
     : child.kind === "edit"
-      ? { fg: "#7dcfff" }
-      : { fg: "#b4bfd4" }
+      ? { fg: 6 }
+      : { dim: true }
   text(frame, x, y, truncate(label, Math.max(6, rightEdge - x - metaW)), labelStyle, rect)
 
   if (rightMeta && rightEdge - metaW > x + 4) {
     let mx = rightEdge - widthOf(rightMeta)
     const toks = rightMeta.split(" ")
     for (let ti = 0; ti < toks.length; ti++) {
-      if (ti > 0) mx = text(frame, mx, y, " ", bg ? { bg } : 0, rect)
+      if (ti > 0) mx = text(frame, mx, y, " ", hilite({}, isHighlighted), rect)
       const tok = toks[ti]!
-      const fg: `#${string}` = tok.startsWith("+") ? "#5fd787" : tok.startsWith("-") ? "#ff7a90" : "#8b93a6"
-      mx = text(frame, mx, y, tok, bg ? { fg, bg } : { fg }, rect)
+      const base: StyleInput = tok.startsWith("+") ? { fg: 2 } : tok.startsWith("-") ? { fg: 1 } : { dim: true }
+      mx = text(frame, mx, y, tok, hilite(base, isHighlighted), rect)
     }
   }
 }
@@ -1006,12 +1005,15 @@ function drawFileEntryRow(
   y: number,
   file: ActivityFileEntry,
   isHighlighted: boolean,
-  bg?: `#${string}`,
 ): void {
   const badge = file.action === "created" ? "A" : file.action === "edited" ? "M" : "R"
-  const badgeFg: `#${string}` =
-    file.action === "created" ? "#5fd787" : file.action === "edited" ? "#f5a623" : "#8b93a6"
-  let x = text(frame, rect.x, y, ` ${badge} `, bg ? { fg: badgeFg, bg, bold: true } : { fg: badgeFg, bold: true }, rect)
+  const badgeStyle: StyleInput =
+    file.action === "created"
+      ? { fg: 2, bold: true }
+      : file.action === "edited"
+        ? { fg: 3, bold: true }
+        : { dim: true, bold: true }
+  let x = text(frame, rect.x, y, ` ${badge} `, hilite(badgeStyle, isHighlighted), rect)
 
   const rightEdge = rect.x + rect.columns - 1
   const delta = formatDiffDelta(file.added, file.removed)
@@ -1022,27 +1024,27 @@ function drawFileEntryRow(
   const metaW = metaText ? widthOf(metaText) + 2 : 0
 
   const pathStyle: StyleInput = isHighlighted
-    ? { fg: "#e6edf7", bg: bg!, bold: true }
+    ? { inverse: true, bold: true }
     : file.edits > 0
-      ? { fg: "#e6edf7" }
+      ? {}
       : frame.theme.muted
   text(frame, x, y, truncate(file.displayPath, Math.max(8, rightEdge - x - metaW)), pathStyle, rect)
 
   if (metaText && rightEdge - metaW > x + 6) {
     let mx = rightEdge - widthOf(metaText)
     for (let i = 0; i < metaParts.length; i++) {
-      if (i > 0) mx = text(frame, mx, y, "  ", bg ? { bg } : 0, rect)
+      if (i > 0) mx = text(frame, mx, y, "  ", hilite({}, isHighlighted), rect)
       const part = metaParts[i]!
       if (part === delta) {
         const toks = part.split(" ")
         for (let ti = 0; ti < toks.length; ti++) {
-          if (ti > 0) mx = text(frame, mx, y, " ", bg ? { bg } : 0, rect)
+          if (ti > 0) mx = text(frame, mx, y, " ", hilite({}, isHighlighted), rect)
           const tok = toks[ti]!
-          const fg: `#${string}` = tok.startsWith("+") ? "#5fd787" : tok.startsWith("-") ? "#ff7a90" : "#8b93a6"
-          mx = text(frame, mx, y, tok, bg ? { fg, bg } : { fg }, rect)
+          const base: StyleInput = tok.startsWith("+") ? { fg: 2 } : tok.startsWith("-") ? { fg: 1 } : { dim: true }
+          mx = text(frame, mx, y, tok, hilite(base, isHighlighted), rect)
         }
       } else {
-        mx = text(frame, mx, y, part, bg ? { fg: "#8b93a6", bg } : frame.theme.muted, rect)
+        mx = text(frame, mx, y, part, hilite(frame.theme.muted, isHighlighted), rect)
       }
     }
   }

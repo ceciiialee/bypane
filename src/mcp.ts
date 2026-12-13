@@ -1,3 +1,4 @@
+import type { JsonPatch, Spec } from "@json-render/core"
 import { existsSync, readFileSync } from "node:fs"
 import {
   type ActivityArtifact,
@@ -10,7 +11,7 @@ import {
 import { loadConfig, saveConfig } from "./config.ts"
 import { sendIpc, socketPathFor } from "./ipc.ts"
 import { detectCallerOrigin, inspectSessionDiagnostics } from "./multiplexer.ts"
-import type { IpcRequest, PresentAppInput, PresentAskInput, PresentInput, PresentUiInput, UiNode } from "./types.ts"
+import type { IpcRequest, PresentAppInput, PresentAskInput, PresentInput, PresentUiInput } from "./types.ts"
 import { getCachedUpdateInfo, readCurrentVersion } from "./update.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -86,14 +87,23 @@ const TOOLS: McpToolDef[] = [
         max: { type: "number" },
         lines: { type: "array", items: { type: "string" }, description: "Log lines (for kind=log)." },
         append: { type: "boolean", description: "Append lines instead of replacing (for kind=log)." },
-        root: {
+        spec: {
           type: "object",
           description:
-            "Declarative UiNode tree (for kind=ui). Containers: col, row, box, divider. Display: text, badge, stat, markdown, meter, sparkline, chart, canvas, table. Controls: slider, toggle, segmented, select, checkboxes, input, timeline (steps|gantt), button.",
+            "Standard @json-render/tui spec `{ root, state?, elements }` (for kind=ui). Standard widgets: Stack, Text, Markdown, Listbox, Table, Dialog, Input, Textarea, CheckboxGroup, Tabs, ScrollArea, Button, Meter, Sparkline, Chart, Canvas. Custom bypane controls: Slider, Toggle, Segmented, Timeline.",
+        },
+        patches: {
+          type: "array",
+          items: { type: "object" },
+          description: "Optional RFC 6902 JsonPatch[] applied in place to an existing kind=ui surface.",
+        },
+        statePatch: {
+          type: "object",
+          description: "Optional state keys or JSON Pointer paths applied in place to an existing kind=ui surface.",
         },
         state: {
           type: "object",
-          description: "Initial reactive state map referenced by control `bind` keys and `{{expr}}` formulas (for kind=ui).",
+          description: "Optional initial state merged into spec.state (for kind=ui).",
         },
         preserveState: { type: "boolean", description: "Preserve user-edited state when updating same id (default true)." },
       },
@@ -103,23 +113,31 @@ const TOOLS: McpToolDef[] = [
   {
     name: "bypane_ui",
     description:
-      "Render a custom generative terminal UI in bypane using composable tui-sdk primitives: layout (col, row, box, divider), visuals (text, badge, stat, markdown, meter, sparkline, chart, canvas, table), and interactive controls (slider, toggle, segmented, select, checkboxes, input, timeline [steps|gantt], button). Supports safe reactive `{{expr}}` templates and formula-driven charts/meters. Set `wait: true` with a `submit: true` button for human-gated submission.",
+      "Render a declarative terminal UI in bypane powered by `@json-render/tui`. Pass a standard spec `{ root, state?, elements }` using the 16 standard widgets (Stack, Text, Markdown, Listbox, Table, Dialog, Input, Textarea, CheckboxGroup, Tabs, ScrollArea, Button, Meter, Sparkline, Chart, Canvas) plus bypane's 4 custom controls (Slider, Toggle, Segmented, Timeline). Supports `$state`, `$bindState`, `$cond`, `$template`, `visible`, `repeat`, `watch`, built-in actions (`setState`, `pushState`, `removeState`, `exit`, plus `confirm` approval dialogs), and bypane actions (`submit`, `send`, `toast`). Re-call with the same `id` using `spec`, `patches`, or `statePatch` to update live in place. Set `wait: true` with a `submit` or `exit` action for human-gated submission.",
     inputSchema: {
       type: "object",
-      required: ["title", "root"],
       properties: {
         id: { type: "string", description: "Stable surface ID to update in place." },
         title: { type: "string", description: "Short tab title." },
-        root: {
+        spec: {
           type: "object",
           description:
-            "Root UiNode tree (e.g. `{ type: 'col', gap: 1, children: [...] }`). Controls bind to `state[bind]`; text/stat/meter/chart support `{{expr}}` expressions (math: min, max, clamp, round, sqrt, fixed, sin, cos).",
+            "Standard @json-render/tui Spec: `{ root: '<id>', state?: {...}, elements: { '<id>': { type, props, children, on?, visible?, repeat?, watch? } } }`.",
         },
-        state: { type: "object", description: "Initial state values bound to interactive controls." },
-        preserveState: { type: "boolean", description: "Preserve user edits on in-place updates (default true)." },
+        patches: {
+          type: "array",
+          items: { type: "object" },
+          description: "Optional streaming/incremental JSON patches (`JsonPatch[]`) applied in place to an existing surface `id`.",
+        },
+        statePatch: {
+          type: "object",
+          description: "Optional state updates (top-level keys or JSON Pointer paths like `/replicas`) applied in place via `session.setValue`.",
+        },
+        state: { type: "object", description: "Optional initial state merged into `spec.state`." },
+        preserveState: { type: "boolean", description: "Preserve user edits on in-place `spec` updates (default true)." },
         wait: {
           type: "boolean",
-          description: "Block until the human presses a `submit: true` button or cancels (default false).",
+          description: "Block until the human triggers a `submit` or `exit` action or cancels (default false).",
         },
         timeoutMs: { type: "number", description: "Optional wait timeout in milliseconds." },
         focus: { type: "boolean", description: "Focus this tab (default true)." },
@@ -372,15 +390,44 @@ export async function handleMcpToolCall(
 
   let ipcReq: IpcRequest
   if (toolName === "bypane_present") {
+    if (args.kind === "ui") {
+      const hasValidSpec = isObj(args.spec) && typeof args.spec.root === "string" && isObj(args.spec.elements)
+      const hasPatches = Array.isArray(args.patches) && args.patches.length > 0
+      const hasStatePatch = isObj(args.statePatch)
+      if (!hasValidSpec && !hasPatches && !hasStatePatch) {
+        return {
+          text: "bypane_present with kind='ui' requires a valid @json-render/tui `spec` ({ root, elements }), `patches`, or `statePatch`.",
+          isError: true,
+        }
+      }
+    }
     const payload = { ...args, origin } as unknown as PresentInput
     ipcReq = { id: reqId, op: "present", payload }
   } else if (toolName === "bypane_ui") {
-    const root = (args.root ?? args.body) as UiNode | undefined
+    const rawSpec = isObj(args.spec)
+      ? args.spec
+      : typeof args.root === "string" && isObj(args.elements)
+        ? { root: args.root, elements: args.elements, ...(isObj(args.state) ? { state: args.state } : {}) }
+        : undefined
+    const spec =
+      rawSpec && typeof rawSpec.root === "string" && isObj(rawSpec.elements)
+        ? (rawSpec as unknown as Spec)
+        : undefined
+    const patches = Array.isArray(args.patches) ? (args.patches as JsonPatch[]) : undefined
+    const statePatch = isObj(args.statePatch) ? args.statePatch : undefined
+    if (!spec && (!patches || patches.length === 0) && !statePatch) {
+      return {
+        text: "bypane_ui requires a valid @json-render/tui `spec` ({ root, elements }), `patches`, or `statePatch`.",
+        isError: true,
+      }
+    }
     const payload: PresentUiInput = {
       id: typeof args.id === "string" ? args.id : undefined,
       kind: "ui",
-      title: typeof args.title === "string" ? args.title : "Interactive UI",
-      root,
+      title: typeof args.title === "string" ? args.title : undefined,
+      spec,
+      patches,
+      statePatch,
       state: isObj(args.state) ? args.state : undefined,
       preserveState: typeof args.preserveState === "boolean" ? args.preserveState : undefined,
       wait: Boolean(args.wait),
@@ -733,7 +780,7 @@ export function serveMcpStdio(session: string): void {
         capabilities: { tools: {} },
         serverInfo: { name: "bypane", title: "bypane", version: SERVER_VERSION },
         instructions:
-          "bypane is a companion terminal pane beside the user's chat (auto-splits in phux/Rex/Herdr/tmux/Ghostty). Proactively push to bypane instead of dumping walls of text or numbered choices into chat, then write a 1-3 sentence pointer in chat: use bypane_present for 3+ step plans/checklists (markdown), docs/READMEs/code ranges for drag-to-quote review (file/markdown), 3+ row comparisons (table), metrics (chart), screenshots/binaries (image/file), or logs; bypane_ask for multi-option choices or approvals (human-only gate); bypane_ui for interactive sliders/toggles/timelines/meters with {{expr}} formulas; bypane_app for arbitrary TypeScript/JavaScript tui-sdk apps in an isolated worker; bypane_activity for folded session activity milestones (auto-negotiates with harness hooks: if hooksActive is true, only push optional phase/note highlights); and bypane_state to read back edits and notes. Reuse stable `id` values to update tabs in place.",
+          "bypane is a companion terminal pane beside the user's chat (auto-splits in phux/Rex/Herdr/tmux/Ghostty). Proactively push to bypane instead of dumping walls of text or numbered choices into chat, then write a 1-3 sentence pointer in chat: use bypane_present for 3+ step plans/checklists (markdown), docs/READMEs/code ranges for drag-to-quote review (file/markdown), 3+ row comparisons (table), metrics (chart), screenshots/binaries (image/file), or logs; bypane_ask for multi-option choices or approvals (human-only gate); bypane_ui for @json-render/tui interactive specs (16 standard widgets + Slider/Toggle/Segmented/Timeline, live patches, and confirm dialogs); bypane_app for arbitrary TypeScript/JavaScript tui-sdk apps in an isolated worker; bypane_activity for folded session activity milestones (auto-negotiates with harness hooks: if hooksActive is true, only push optional phase/note highlights); and bypane_state to read back edits and notes. Reuse stable `id` values to update tabs in place.",
       })
     } else if (method === "ping") {
       reply(id, {})

@@ -158,12 +158,12 @@ export default function createSpringStudio(ctx: SpringAppContext) {
         const [k1, k2, k3] = split(kpiRow, "columns", [-1, -1, -1], 1)
         if (k1) {
           const inner = inset(drawBox(frame.cells, k1, { title: "Feel · ζ", style: frame.styles.style(frame.theme.border) }), [0, 1])
-          text(frame, inner.x, inner.y, truncate(`${sim.feel} (${sim.zeta.toFixed(2)})`, inner.columns), sim.zeta < 0.72 ? { fg: "#f5a623", bold: true } : frame.theme.primary, inner)
+          text(frame, inner.x, inner.y, truncate(`${sim.feel} (${sim.zeta.toFixed(2)})`, inner.columns), sim.zeta < 0.72 ? { fg: 3, bold: true } : frame.theme.primary, inner)
           if (inner.rows >= 2) text(frame, inner.x, inner.y + 1, truncate(`k${stiffness} d${damping} m${mass.toFixed(1)}`, inner.columns), frame.theme.muted, inner)
         }
         if (k2) {
           const inner = inset(drawBox(frame.cells, k2, { title: "Overshoot", style: frame.styles.style(frame.theme.border) }), [0, 1])
-          text(frame, inner.x, inner.y, `${sim.overshootPct}%`, sim.overshootPct > 25 ? { fg: "#ff7a90", bold: true } : frame.theme.success, inner)
+          text(frame, inner.x, inner.y, `${sim.overshootPct}%`, sim.overshootPct > 25 ? frame.theme.destructive : frame.theme.success, inner)
           if (inner.rows >= 2) text(frame, inner.x, inner.y + 1, truncate(sim.overshootPct === 0 ? "no bounce" : "above target", inner.columns), frame.theme.muted, inner)
         }
         if (k3) {
@@ -205,15 +205,15 @@ export default function createSpringStudio(ctx: SpringAppContext) {
             const leftPad = inner.x + 2
             const span = Math.max(4, inner.columns - 8)
             const puckX = Math.max(inner.x + 1, Math.min(inner.x + inner.columns - 5, Math.round(leftPad + normPuck * span)))
-            text(frame, leftPad, trackY, "┄".repeat(Math.max(1, span + 3)), { fg: "#7588aa", bg: "#101624" }, inner)
-            paint(frame, { x: puckX, y: trackY, columns: 4, rows: 1 }, { fg: "#0e131d", bg: "#7aa2ff", bold: true })
-            text(frame, puckX, trackY, " ◆◆ ", { fg: "#0e131d", bg: "#7aa2ff", bold: true }, inner)
+            text(frame, leftPad, trackY, "┄".repeat(Math.max(1, span + 3)), frame.theme.muted, inner)
+            paint(frame, { x: puckX, y: trackY, columns: 4, rows: 1 }, frame.theme.highlight)
+            text(frame, puckX, trackY, " ◆◆ ", frame.theme.highlight, inner)
 
             const labelY = inner.y + inner.rows - 1
             if (labelY > trackY) {
               const status = ` x=${pos.toFixed(2)} → ${target}.0  v=${vel.toFixed(1)} `
-              paint(frame, { x: inner.x, y: labelY, columns: inner.columns, rows: 1 }, { fg: "#cbd6ea", bg: "#101624" })
-              text(frame, inner.x, labelY, truncate(status, inner.columns), { fg: "#cbd6ea", bg: "#101624" }, inner)
+              paint(frame, { x: inner.x, y: labelY, columns: inner.columns, rows: 1 }, frame.theme.heading)
+              text(frame, inner.x, labelY, truncate(status, inner.columns), frame.theme.heading, inner)
             }
           }
         }

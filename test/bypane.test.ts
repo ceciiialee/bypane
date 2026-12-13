@@ -19,7 +19,6 @@ import {
 } from "../src/activity.ts"
 import { loadConfig, saveConfig } from "../src/config.ts"
 import { createDemoPng, loadDemoSurfaces } from "../src/demo.ts"
-import { evalExpr, evalNumber, evalSeriesValues, interpolateText } from "../src/expr.ts"
 import {
   discoverHookTargets,
   ingestHookPayload,
@@ -514,21 +513,7 @@ test("tui/prompt selectPrompt works cleanly with bypaneTheme for setup wizard", 
   assert.equal(picked, "below:38")
 })
 
-test("Expression evaluator safely interpolates templates, math, ternaries, and formula series", () => {
-  const scope = { replicas: 4, canaryPct: 20, region: "global", autoRollback: true }
-  assert.equal(interpolateText("${{replicas * 38}}/mo ({{region}})", scope), "$152/mo (global)")
-  assert.equal(
-    interpolateText("{{canaryPct > 50 ? 'warn' : 'success'}}", scope),
-    "success",
-  )
-  assert.equal(evalExpr("round(14 + 48 / sqrt(replicas))", scope), 38)
-  assert.equal(evalNumber("{{clamp(replicas * 10, 0, 100)}}", scope), 40)
-
-  const pts = evalSeriesValues({ points: 5, expr: "round(10 + replicas * t, 1)" }, scope)
-  assert.deepEqual(pts, [10, 11, 12, 13, 14])
-})
-
-test("Generative UI Rollout Tuner updates reactive stats, meters, and charts live and enforces human-only submit", async () => {
+test("Generative UI Rollout Tuner renders @json-render/tui + custom controls, syncs live state, and enforces human-only submit", async () => {
   const store = new WorkspaceStore("test-ui-tuner")
   loadDemoSurfaces(store)
   store.focus("demo-tuner")
@@ -543,12 +528,12 @@ test("Generative UI Rollout Tuner updates reactive stats, meters, and charts liv
   const app = createTestApp({ columns: 92, rows: 34, mouse: true, theme: bypaneTheme, view: ui.view, keys: ui.keys })
   const agent = createAgent(app, { allow: ui.allowAgentStep })
 
-  // Initial render: replicas=4 -> $152/mo, 38 ms, canaryPct=20%
+  // Initial render: replicas=4, region=us-east, canaryPct=20%, autoRollback=true
   const screen0 = app.screen().join("\n")
-  assert.ok(screen0.includes("Est. Cost"))
-  assert.ok(screen0.includes("$152/mo"))
-  assert.ok(screen0.includes("38 ms"))
-  assert.ok(screen0.includes("20%"))
+  assert.ok(screen0.includes("Topology"))
+  assert.ok(screen0.includes("4 pods · us-east"))
+  assert.ok(screen0.includes("20% traffic"))
+  assert.ok(screen0.includes("auto-rollback ON"))
   assert.ok(screen0.includes("Apply Rollout"))
 
   // First focusable control is Replicas slider; Shift+Right steps by 5 (4 -> 9)
@@ -557,15 +542,15 @@ test("Generative UI Rollout Tuner updates reactive stats, meters, and charts liv
   assert.ok(surf && surf.kind === "ui")
   assert.equal(surf.state.replicas, 9)
 
-  // Reactive cost & p99 update immediately ($342/mo, round(14 + 48/3) = 30 ms)
+  // Reactive $template updates immediately
   const screen1 = app.screen().join("\n")
-  assert.ok(screen1.includes("$342/mo"), `Expected $342/mo in:\n${screen1}`)
-  assert.ok(screen1.includes("30 ms"), `Expected 30 ms in:\n${screen1}`)
+  assert.ok(screen1.includes("9 pods · us-east"), `Expected 9 pods · us-east in:\n${screen1}`)
 
   // Tab to Canary slider, step right once (20 -> 25)
   app.press("tab")
   app.press("right")
   assert.equal(surf.state.canaryPct, 25)
+  assert.ok(app.screen().join("\n").includes("25% traffic"))
 
   // Tab to Region segmented control, switch right (us-east -> eu-west)
   app.press("tab")
@@ -576,13 +561,13 @@ test("Generative UI Rollout Tuner updates reactive stats, meters, and charts liv
   app.press("tab")
   app.press("space")
   assert.equal(surf.state.autoRollback, false)
-  assert.ok(app.screen().join("\n").includes("guard OFF"))
+  assert.ok(app.screen().join("\n").includes("auto-rollback OFF"))
 
   // Agent snapshot exposes slider/toggle/segmented/button, and human-only submit is blocked!
   const snap = agent.snapshot()
-  assert.ok(snap.components.some((c) => c.ref === "ui-slider-demo-tuner-replicas"))
-  assert.ok(snap.components.some((c) => c.ref === "ui-submit-demo-tuner-apply"))
-  const blocked = agent.act({ steps: [{ ref: "ui-submit-demo-tuner-apply", action: "press", args: [] }] })
+  assert.ok(snap.components.some((c) => c.ref === "replicasSlider"))
+  assert.ok(snap.components.some((c) => c.ref === "applyBtn"))
+  const blocked = agent.act({ steps: [{ ref: "applyBtn", action: "press", args: [] }] })
   assert.equal(blocked.ok, false)
   assert.equal(surf.submission.status, "idle")
 
@@ -605,7 +590,8 @@ test("Generative UI Rollout Tuner updates reactive stats, meters, and charts liv
     assert.equal(sub.action, "apply")
     assert.equal(sub.state.replicas, 9)
   }
-  assert.ok(app.screen().join("\n").includes("✓ SUBMITTED (apply)"))
+  assert.ok(app.screen().join("\n").includes("✓ Submitted (apply)"))
+  ui.dispose()
 })
 
 test("Generative UI interactive Gantt timeline updates reactive stage inspector and works via MCP bypane_ui", async () => {
@@ -620,16 +606,13 @@ test("Generative UI interactive Gantt timeline updates reactive stage inspector 
 
   const before = app.screen().join("\n")
   assert.ok(before.includes("Pipeline Waterfall"))
-  assert.ok(before.includes("Selected Stage · Canary Rollout"))
-  assert.ok(before.includes("58s → 94s"))
-  assert.ok(before.includes("↑/↓ stages"))
-  assert.ok(!before.includes("←/→ adjust"))
+  assert.ok(before.includes("Stage: canary"))
+  assert.ok(before.includes("↑/↓ select"))
 
   // Move right/down to Global Promotion -> reactive stage card updates immediately!
   app.press("right")
   const after = app.screen().join("\n")
-  assert.ok(after.includes("Selected Stage · Global Promotion"))
-  assert.ok(after.includes("94s → 120s"))
+  assert.ok(after.includes("Stage: global"), `Expected Stage: global in:\n${after}`)
 
   // Also test end-to-end blocking `bypane_ui` over Unix socket IPC + MCP
   const server = startIpcServer(
@@ -652,14 +635,34 @@ test("Generative UI interactive Gantt timeline updates reactive stage inspector 
         title: "Temp Tuner",
         wait: true,
         timeoutMs: 3000,
-        state: { temp: 70 },
-        root: {
-          type: "col",
-          gap: 1,
-          children: [
-            { type: "slider", bind: "temp", label: "Temperature", min: 0, max: 100, step: 5, unit: "%" },
-            { type: "button", action: "confirm", label: "Save", variant: "primary", submit: true },
-          ],
+        spec: {
+          root: "root",
+          state: { temp: 70 },
+          elements: {
+            root: {
+              type: "Stack",
+              props: { direction: "vertical", gap: 1 },
+              children: ["tempSlider", "saveBtn"],
+            },
+            tempSlider: {
+              type: "Slider",
+              props: {
+                value: { $bindState: "/temp" },
+                label: "Temperature",
+                min: 0,
+                max: 100,
+                step: 5,
+                unit: "%",
+              },
+              children: [],
+            },
+            saveBtn: {
+              type: "Button",
+              props: { label: "Save", tone: "primary" },
+              on: { press: { action: "submit", params: { action: "confirm" } } },
+              children: [],
+            },
+          },
         },
       },
       false,
@@ -681,7 +684,184 @@ test("Generative UI interactive Gantt timeline updates reactive stage inspector 
     assert.equal(parsed.submission.state.temp, 75)
   } finally {
     server.close()
+    ui.dispose()
   }
+})
+
+test("@json-render/tui standard widgets, confirm dialogs, custom actions (send/toast/exit), and live patches/statePatch", async () => {
+  const store = new WorkspaceStore("test-json-render-features")
+  const sent: string[] = []
+  const ui = createBypaneUi(store, "/tmp/test.sock", {
+    onSendFeedback: (_s, summary) => {
+      sent.push(summary)
+      return { ok: true, via: "mock-pane" }
+    },
+  })
+
+  store.present({
+    id: "dash",
+    kind: "ui",
+    title: "Deploy Console",
+    wait: true,
+    origin: { mux: "standalone", label: "agent" },
+    spec: {
+      root: "root",
+      state: {
+        tab: "overview",
+        note: "initial",
+        status: "Ready",
+      },
+      elements: {
+        root: {
+          type: "Stack",
+          props: { direction: "vertical", gap: 1 },
+          children: ["statusText", "tabs", "noteInput", "row"],
+        },
+        statusText: {
+          type: "Text",
+          props: { content: { $template: "Status: ${/status}" }, tone: "primary" },
+          children: [],
+        },
+        tabs: {
+          type: "Tabs",
+          props: {
+            value: { $bindState: "/tab" },
+            items: [
+              { value: "overview", label: "Overview" },
+              { value: "logs", label: "Logs" },
+            ],
+            size: 5,
+          },
+          children: ["overviewPanel", "logsPanel"],
+        },
+        overviewPanel: {
+          type: "Table",
+          props: {
+            columns: [{ label: "Service" }, { label: "State" }],
+            rows: [
+              { value: "api", cells: ["api", "healthy"] },
+              { value: "worker", cells: ["worker", "healthy"] },
+            ],
+          },
+          children: [],
+        },
+        logsPanel: {
+          type: "Text",
+          props: { content: "Streaming logs..." },
+          children: [],
+        },
+        noteInput: {
+          type: "Input",
+          props: { value: { $bindState: "/note" }, label: "Release note", size: 2 },
+          children: [],
+        },
+        row: {
+          type: "Stack",
+          props: { direction: "horizontal", gap: 1, size: 1 },
+          children: ["toastBtn", "sendBtn", "exitBtn"],
+        },
+        toastBtn: {
+          type: "Button",
+          props: { label: "Ping" },
+          on: { press: { action: "toast", params: { message: "Pinged!", tone: "info" } } },
+          children: [],
+        },
+        sendBtn: {
+          type: "Button",
+          props: { label: "Notify" },
+          on: { press: { action: "send", params: { message: "Heads up from UI" } } },
+          children: [],
+        },
+        exitBtn: {
+          type: "Button",
+          props: { label: "Finish", tone: "primary" },
+          on: {
+            press: {
+              action: "exit",
+              params: { result: { deployed: true } },
+              confirm: {
+                title: "Confirm Deploy",
+                message: "Proceed with release?",
+                confirmLabel: "Deploy",
+                cancelLabel: "Back",
+              },
+            },
+          },
+          children: [],
+        },
+      },
+    },
+  })
+
+  const app = createTestApp({ columns: 92, rows: 30, mouse: true, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const s0 = app.screen().join("\n")
+  assert.ok(s0.includes("Deploy Console"), "bypane header preserved")
+  assert.ok(s0.includes("Status: Ready"))
+  assert.ok(s0.includes("Overview"))
+  assert.ok(s0.includes("api"))
+
+  // Live statePatch updates in place without tearing down the session
+  store.present({
+    id: "dash",
+    kind: "ui",
+    statePatch: { "/status": "Baked" },
+  })
+  app.frame.redraw()
+  app.settle()
+  assert.ok(app.screen().join("\n").includes("Status: Baked"))
+
+  // Live JSON Patch updates element text in place while preserving state
+  store.present({
+    id: "dash",
+    kind: "ui",
+    patches: [{ op: "replace", path: "/elements/logsPanel/props/content", value: "Patched logs!" }],
+  })
+  app.frame.redraw()
+  app.settle()
+  const surf = store.get("dash")
+  assert.ok(surf && surf.kind === "ui")
+  assert.equal(surf.state.status, "Baked")
+
+  function focusRef(ref: string): void {
+    for (let i = 0; i < 30; i++) {
+      if (app.focused() === ref || app.focused().startsWith(`${ref}/`)) return
+      app.press("tab")
+    }
+    throw new Error(`Could not focus ${ref}; currently focused: ${app.focused()}`)
+  }
+
+  // Focus toastBtn -> press -> sets toast
+  focusRef("toastBtn")
+  app.press("enter")
+  assert.equal(store.toast?.text, "Pinged!")
+
+  // Focus sendBtn -> press -> pushes message + state without submitting
+  focusRef("sendBtn")
+  app.press("enter")
+  assert.equal(sent.length, 1)
+  assert.ok(sent[0]!.includes("Heads up from UI"))
+  assert.equal(surf.submission.status, "pending")
+
+  // Focus exitBtn -> press -> opens confirm dialog; Escape closes confirm dialog without cancelling bypane surface!
+  focusRef("exitBtn")
+  app.press("enter")
+  assert.ok(app.screen().join("\n").includes("Confirm Deploy"))
+  app.press("escape")
+  assert.equal(surf.submission.status, "pending", "Escape should dismiss confirm dialog, not cancel surface")
+
+  // Open confirm again and accept -> built-in `exit` resolves waitForUi with result
+  focusRef("exitBtn")
+  app.press("enter")
+  assert.ok(app.screen().join("\n").includes("Confirm Deploy"))
+  const waiter = store.waitForUi("dash", 2000)
+  app.press("enter") // focused on __confirm_accept__
+  const sub = await waiter
+  assert.equal(sub.status, "submitted")
+  if (sub.status === "submitted") {
+    assert.equal(sub.action, "exit")
+    assert.deepEqual(sub.result, { deployed: true })
+  }
+  ui.dispose()
 })
 
 test("Notes capture state scope, send only the new note on Enter, and keep per-note scope in full summary", () => {
@@ -1034,8 +1214,8 @@ test("Markdown and File surfaces support mouse drag fragment highlight, quoted n
   const mdSurf = store.get("doc")
   assert.ok(mdSurf && mdSurf.kind === "markdown")
   assert.equal(mdSurf.selection?.text, "beyond the chat")
-  // Highlighted cell uses highlight background color (#7aa2ff)
-  assert.equal(app.cell(hit.x, hit.y).bg, "#7aa2ff")
+  // Highlighted cell uses inverse highlight from defaultTheme
+  assert.equal(app.cell(hit.x, hit.y).inverse, true)
 
   // 'y' copies only the selected fragment
   app.press("y")
@@ -1949,12 +2129,18 @@ test("Concurrent blocking ask/ui waits tie each submission to its own requestId 
           kind: "ui",
           title: "Tuner",
           state: { workers: 2 },
-          root: {
-            type: "col",
-            children: [
-              { type: "text", content: "Workers: {{workers}}" },
-              { type: "button", action: "apply", label: "Apply", submit: true },
-            ],
+          spec: {
+            root: "col",
+            elements: {
+              col: { type: "Stack", props: { direction: "vertical" }, children: ["lbl", "btn"] },
+              lbl: { type: "Text", props: { content: { $template: "Workers: ${/workers}" } }, children: [] },
+              btn: {
+                type: "Button",
+                props: { label: "Apply" },
+                on: { press: { action: "submit", params: { action: "apply" } } },
+                children: [],
+              },
+            },
           },
           wait: true,
         },
@@ -1975,12 +2161,18 @@ test("Concurrent blocking ask/ui waits tie each submission to its own requestId 
           kind: "ui",
           title: "Tuner",
           state: { workers: 2, note: "updated" },
-          root: {
-            type: "col",
-            children: [
-              { type: "text", content: "Workers: {{workers}}" },
-              { type: "button", action: "apply", label: "Apply", submit: true },
-            ],
+          spec: {
+            root: "col",
+            elements: {
+              col: { type: "Stack", props: { direction: "vertical" }, children: ["lbl", "btn"] },
+              lbl: { type: "Text", props: { content: { $template: "Workers: ${/workers}" } }, children: [] },
+              btn: {
+                type: "Button",
+                props: { label: "Apply" },
+                on: { press: { action: "submit", params: { action: "apply" } } },
+                children: [],
+              },
+            },
           },
         },
       },
@@ -2037,9 +2229,17 @@ test("Blocking ui_wait honors deadlines beyond 5s, handles short timeouts, clean
         wait: true,
         timeoutMs: 120,
         state: { count: 1 },
-        root: {
-          type: "col",
-          children: [{ type: "button", action: "save", label: "Save", submit: true }],
+        spec: {
+          root: "col",
+          elements: {
+            col: { type: "Stack", props: { direction: "vertical" }, children: ["saveBtn"] },
+            saveBtn: {
+              type: "Button",
+              props: { label: "Save" },
+              on: { press: { action: "submit", params: { action: "save" } } },
+              children: [],
+            },
+          },
         },
       },
       false,
@@ -2127,9 +2327,17 @@ test("Blocking ui_wait honors deadlines beyond 5s, handles short timeouts, clean
         wait: true,
         timeoutMs: 12_000,
         state: { jobs: 4 },
-        root: {
-          type: "col",
-          children: [{ type: "button", action: "confirm", label: "Confirm", submit: true }],
+        spec: {
+          root: "col",
+          elements: {
+            col: { type: "Stack", props: { direction: "vertical" }, children: ["confirmBtn"] },
+            confirmBtn: {
+              type: "Button",
+              props: { label: "Confirm" },
+              on: { press: { action: "submit", params: { action: "confirm" } } },
+              children: [],
+            },
+          },
         },
       },
       false,
@@ -2591,4 +2799,158 @@ test("Update checker compares semver, caches for 24h, detects install methods, u
   const narrow = createTestApp({ columns: 44, rows: 16, theme: bypaneTheme, view: ui.view, keys: ui.keys })
   const narrowFooter = narrow.screen()[15] ?? ""
   assert.ok(narrowFooter.includes("↑ 0.6.2"), `Expected compact update badge in narrow footer, got: ${narrowFooter}`)
+})
+
+test("PR #1 audit regressions: prefix refs, preserveState, state-only updates, send/exit lifecycle, and bypane_present validation", async () => {
+  const store = new WorkspaceStore("test-pr1-regressions")
+  const sent: string[] = []
+  const ui = createBypaneUi(store, "/tmp/test-regressions.sock", {
+    onSendFeedback: (_s, summary) => {
+      sent.push(summary)
+      return { ok: true, via: "mock-pane" }
+    },
+  })
+
+  store.present({
+    id: "reg",
+    kind: "ui",
+    title: "Regressions",
+    origin: { mux: "standalone", label: "agent" },
+    spec: {
+      root: "root",
+      state: { count: 10, mode: "a" },
+      elements: {
+        root: {
+          type: "Stack",
+          props: { direction: "vertical", gap: 0 },
+          children: ["btn", "btn-preview", "sendBtn", "exitBtn", "slider"],
+        },
+        slider: {
+          type: "Slider",
+          props: { value: { $bindState: "/count" }, label: "Count", min: 0, max: 100, step: 1 },
+          watch: {
+            "/count": { action: "send", params: { message: "should be stripped" } },
+          },
+          children: [],
+        },
+        btn: {
+          type: "Button",
+          props: { label: "Submit" },
+          on: { press: { action: "submit", params: { action: "save" } } },
+          children: [],
+        },
+        "btn-preview": {
+          type: "Button",
+          props: { label: "Preview" },
+          on: { press: { action: "setState", params: { statePath: "/mode", value: "b" } } },
+          children: [],
+        },
+        sendBtn: {
+          type: "Button",
+          props: { label: "Send" },
+          on: { press: { action: "send", params: { message: "hi" } } },
+          children: [],
+        },
+        exitBtn: {
+          type: "Button",
+          props: { label: "Exit" },
+          on: { press: { action: "exit", params: { result: { ok: true } } } },
+          children: [],
+        },
+      },
+    },
+  })
+
+  const app = createTestApp({ columns: 80, rows: 24, mouse: true, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const agent = createAgent(app, { allow: ui.allowAgentStep })
+
+  // 1. Sibling element "btn-preview" is NOT blocked by prefix "btn", while "btn" and "sendBtn" ARE blocked.
+  const clickPreview = agent.act({ steps: [{ ref: "btn-preview", action: "activate", args: [] }] })
+  assert.equal(clickPreview.ok, true)
+  const surf = store.get("reg")
+  assert.ok(surf && surf.kind === "ui")
+  assert.equal(surf.state.mode, "b")
+
+  const clickSend = agent.act({ steps: [{ ref: "sendBtn", action: "activate", args: [] }] })
+  assert.equal(clickSend.ok, false)
+  assert.equal(sent.length, 0)
+
+  // 2. Focus on human-only "btn" followed by untargeted Enter is also blocked on idle UI surface.
+  const focusSubmit = agent.act({ steps: [{ ref: "btn", action: "focus", args: [] }] })
+  assert.equal(focusSubmit.ok, true)
+  const untargetedEnter = agent.act({ steps: [{ ref: "", action: "press", args: ["enter"] }] })
+  assert.equal(untargetedEnter.ok, false)
+
+  // 3. preserveState: true keeps unedited count=10 even if new spec has state: { count: 1 }
+  store.present({
+    id: "reg",
+    kind: "ui",
+    preserveState: true,
+    spec: {
+      root: "root",
+      state: { count: 1, mode: "a" },
+      elements: surf.spec.elements,
+    },
+  })
+  app.frame.redraw()
+  app.settle()
+  assert.equal(store.get("reg")?.kind === "ui" && (store.get("reg") as any).state.count, 10)
+
+  // 4. Human edits count (10 -> 11, marking /count dirty); explicit input.state override still applies!
+  for (let i = 0; i < 10; i++) {
+    if (app.focused() === "slider" || app.focused().startsWith("slider/")) break
+    app.press("tab")
+  }
+  app.press("right")
+  assert.equal((store.get("reg") as any).state.count, 11)
+  // watch send was stripped so sent is still 0
+  assert.equal(sent.length, 0)
+
+  store.present({
+    id: "reg",
+    kind: "ui",
+    preserveState: true,
+    state: { count: 99 },
+    spec: {
+      root: "root",
+      state: { count: 1 },
+      elements: surf.spec.elements,
+    },
+  })
+  app.frame.redraw()
+  app.settle()
+  assert.equal((store.get("reg") as any).state.count, 99)
+
+  // 5. state-only update reaches TuiSession
+  store.present({
+    id: "reg",
+    kind: "ui",
+    state: { count: 42 },
+  })
+  app.frame.redraw()
+  app.settle()
+  assert.equal((store.get("reg") as any).state.count, 42)
+
+  // 6. Triggering exit rebuilds a responsive session instead of freezing the tab
+  for (let i = 0; i < 20; i++) {
+    if (app.focused() === "exitBtn" || app.focused().startsWith("exitBtn/")) break
+    app.press("tab")
+  }
+  assert.ok(app.focused() === "exitBtn" || app.focused().startsWith("exitBtn/"))
+  app.press("enter")
+  app.settle()
+  assert.equal((store.get("reg") as any).submission.status, "submitted")
+  // Tab still responds to btn-preview after exit!
+  const afterExit = agent.act({ steps: [{ ref: "btn-preview", action: "activate", args: [] }] })
+  assert.equal(afterExit.ok, true)
+
+  // 7. bypane_present with kind="ui" rejects legacy root node trees
+  const badPresent = await handleMcpToolCall(
+    "bypane-reg-test",
+    "bypane_present",
+    { kind: "ui", title: "Legacy", root: { type: "col", children: [] } },
+    false,
+  )
+  assert.equal(badPresent.isError, true)
+  ui.dispose()
 })

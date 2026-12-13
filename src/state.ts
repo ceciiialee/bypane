@@ -1,3 +1,4 @@
+import { type Spec, setByPath } from "@json-render/core"
 import { readFileSync, statSync } from "node:fs"
 import { basename, extname, resolve } from "node:path"
 import { type ActivityEvent, aggregateActivity } from "./activity.ts"
@@ -32,11 +33,11 @@ import type {
   SurfaceSummary,
   TableColumnDef,
   TableSurface,
-  UiNode,
+  UiPendingUpdate,
   UiSubmission,
   UiSurface,
 } from "./types.ts"
-import { collectUiDefaults } from "./ui-surface.ts"
+import { EMPTY_UI_SPEC } from "./ui-surface.ts"
 
 const CHECKLIST_RE = /^(\s*[-*+]\s+\[)([ xX])(\]\s+)(.*)$/
 const FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/
@@ -742,7 +743,7 @@ export class WorkspaceStore {
     return this.uiWaiters.has(surfaceId)
   }
 
-  submitUi(surfaceId: string, action: string): boolean {
+  submitUi(surfaceId: string, action: string, result?: unknown): boolean {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "ui") return false
     const now = Date.now()
@@ -752,7 +753,8 @@ export class WorkspaceStore {
     const submission: UiSubmission = {
       status: "submitted",
       action,
-      state: { ...s.state },
+      state: structuredClone(s.state),
+      ...(result !== undefined ? { result } : {}),
       submittedAt: now,
       ...(requestId ? { requestId } : {}),
       delivered,
@@ -1413,13 +1415,67 @@ export class WorkspaceStore {
     now: number,
   ): UiSurface {
     const prev = existing && existing.kind === "ui" ? existing : undefined
-    const root: UiNode = input.root ?? input.body ?? { type: "text", content: "(empty ui surface)", tone: "muted" }
     const preserve = input.preserveState !== false
-    const state: Record<string, unknown> = {
-      ...(input.state ?? {}),
-      ...(preserve && prev ? prev.state : {}),
+    const incomingSpec: Spec | undefined = input.spec
+      ? {
+          ...input.spec,
+          ...(input.state
+            ? {
+                state: {
+                  ...(input.spec.state ?? {}),
+                  ...input.state,
+                },
+              }
+            : {}),
+        }
+      : undefined
+    const spec: Spec = incomingSpec ?? prev?.spec ?? EMPTY_UI_SPEC
+
+    const state: Record<string, unknown> = structuredClone(
+      prev
+        ? preserve
+          ? {
+              ...(incomingSpec?.state ?? {}),
+              ...prev.state,
+              ...(input.state ?? {}),
+            }
+          : {
+              ...(incomingSpec?.state ?? {}),
+              ...(input.state ?? {}),
+            }
+        : {
+            ...(spec.state ?? {}),
+            ...(input.state ?? {}),
+          },
+    )
+
+    if (input.statePatch) {
+      for (const [key, value] of Object.entries(input.statePatch)) {
+        const path = key.startsWith("/") ? key : `/${key}`
+        setByPath(state, path, value)
+      }
     }
-    collectUiDefaults(root, state)
+
+    const pendingUpdates: UiPendingUpdate[] = prev ? [...prev.pendingUpdates] : []
+    const hasPatches = Boolean(input.patches && input.patches.length > 0)
+    const hasStatePatch = Boolean(input.statePatch && Object.keys(input.statePatch).length > 0)
+    const hasStateOverride = Boolean(input.state && Object.keys(input.state).length > 0)
+    if (prev) {
+      if (incomingSpec || hasPatches || hasStatePatch || hasStateOverride) {
+        pendingUpdates.push({
+          spec: input.spec,
+          patches: hasPatches ? input.patches : undefined,
+          statePatch: hasStatePatch ? input.statePatch : hasStateOverride && !incomingSpec ? input.state : undefined,
+          stateOverride: incomingSpec && hasStateOverride ? input.state : undefined,
+          preserveState: preserve,
+        })
+      }
+    } else if (hasPatches) {
+      pendingUpdates.push({
+        patches: input.patches,
+        preserveState: true,
+      })
+    }
 
     const keepWaitingState = !input.wait && Boolean(prev && (this.uiWaiters.has(id) || prev.submission.status !== "idle"))
     const submission: UiSubmission = input.wait
@@ -1431,15 +1487,17 @@ export class WorkspaceStore {
     return {
       id,
       kind: "ui",
-      title: input.title || "Interactive UI",
-      root,
+      title: input.title || prev?.title || "Interactive UI",
+      spec,
+      revision: prev ? prev.revision + 1 : 1,
       state,
+      pendingUpdates,
       lastAction: prev?.lastAction,
       submission,
       activeRequestId: input.wait ? undefined : keepWaitingState ? prev?.activeRequestId : undefined,
       callerLost: input.wait ? false : keepWaitingState ? prev?.callerLost : false,
       callerLostReason: input.wait ? undefined : keepWaitingState ? prev?.callerLostReason : undefined,
-      origin: input.origin,
+      origin: input.origin ?? prev?.origin,
       notes,
       unread: false,
       createdAt,
@@ -1945,6 +2003,9 @@ export function formatFeedbackSummary(surface: Surface, options?: FeedbackFormat
         shallowStateEqual(surface.state, surface.submission.state)
       ) {
         lines.push(`Submitted action: ${surface.submission.action}`)
+        if (surface.submission.result !== undefined) {
+          lines.push(`Result: ${JSON.stringify(surface.submission.result)}`)
+        }
       } else if (surface.lastAction && surface.submission.status !== "submitted") {
         lines.push(`Last action: ${surface.lastAction.action}`)
       }

@@ -200,7 +200,7 @@ async function main(): Promise<void> {
           kind: "ui",
           title: "Rollout",
           state: { replicas: 9, canaryPct: 20, region: "us-east", autoRollback: true },
-          root: tuner.root,
+          spec: tuner.spec,
           origin,
           focus: true,
         },
