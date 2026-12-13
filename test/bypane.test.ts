@@ -2954,3 +2954,115 @@ test("PR #1 audit regressions: prefix refs, preserveState, state-only updates, s
   assert.equal(badPresent.isError, true)
   ui.dispose()
 })
+
+test("Rex auto-dock prevents duplicate bypane panes on concurrent sends and existing window panes", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "bypane-rex-dedup-"))
+  const binDir = join(tmpDir, "bin")
+  mkdirSync(binDir, { recursive: true })
+  const countFile = join(tmpDir, "split-count.txt")
+  const blocksFile = join(tmpDir, "blocks.json")
+  writeFileSync(countFile, "0", "utf8")
+  writeFileSync(
+    blocksFile,
+    JSON.stringify({
+      blocks: [
+        {
+          block_id: "block:shell-1",
+          label: "shell",
+          placement: "placed",
+          window_id: "window:win-dup-test",
+        },
+      ],
+    }),
+    "utf8",
+  )
+
+  const fakeRex = join(binDir, "rex")
+  writeFileSync(
+    fakeRex,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "whoami") {
+  console.log(JSON.stringify({
+    session_id: "session:sess-dup-test",
+    window_id: "window:win-dup-test",
+    block_id: "block:shell-1",
+  }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "ls") {
+  console.log(fs.readFileSync(${JSON.stringify(blocksFile)}, "utf8"));
+  process.exit(0);
+}
+if (args[0] === "split") {
+  const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8").trim()) + 1;
+  fs.writeFileSync(${JSON.stringify(countFile)}, String(n), "utf8");
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  )
+
+  const prevPath = process.env.PATH
+  const prevRexBlock = process.env.REX_BLOCK
+  const prevRexServer = process.env.REX_SERVER
+  const prevTmux = process.env.TMUX
+  const prevHerdr = process.env.HERDR_ENV
+  const prevPhux = process.env.PHUX_PANE_ID
+  process.env.PATH = `${binDir}:${prevPath ?? ""}`
+  process.env.REX_BLOCK = "block:shell-1"
+  process.env.REX_SERVER = "unix:///tmp/fake-rex.sock"
+  delete process.env.TMUX
+  delete process.env.HERDR_ENV
+  delete process.env.PHUX_PANE_ID
+
+  const session = `rex-window_win-dup-test-${Date.now()}`
+  const sockPath = socketPathFor(session)
+  let server: ReturnType<typeof startIpcServer> | undefined
+  try {
+    // 1. Concurrent sendIpc calls must only invoke auto-dock once while waiting for socket readiness.
+    const delayedServer = setTimeout(() => {
+      server = startIpcServer(session, (req) => ({ id: req.id, ok: true, result: { pong: req.id } }))
+    }, 150)
+
+    const [r1, r2] = await Promise.all([
+      sendIpc(session, { id: "c1", op: "list" }),
+      sendIpc(session, { id: "c2", op: "list" }),
+    ])
+    clearTimeout(delayedServer)
+    assert.equal(r1.ok, true)
+    assert.equal(r2.ok, true)
+    assert.equal(Number(readFileSync(countFile, "utf8").trim()), 1, "concurrent sends must spawn only one pane")
+
+    // 2. When the Rex window already has a placed "bypane" block, mismatched rex-* auto-dock must not spawn a second pane.
+    writeFileSync(
+      blocksFile,
+      JSON.stringify({
+        blocks: [
+          { block_id: "block:shell-1", label: "shell", placement: "placed", window_id: "window:win-dup-test" },
+          { block_id: "block:bypane-1", label: "bypane", placement: "placed", window_id: "window:win-dup-test" },
+        ],
+      }),
+      "utf8",
+    )
+    const mismatched = autoDockPane("rex-window_other-window")
+    assert.equal(mismatched.ok, false)
+    assert.equal(Number(readFileSync(countFile, "utf8").trim()), 1, "existing window bypane pane must block duplicate rex-* split")
+  } finally {
+    server?.close()
+    if (existsSync(sockPath)) unlinkSync(sockPath)
+    if (existsSync(`${sockPath}.dock.lock`)) unlinkSync(`${sockPath}.dock.lock`)
+    if (prevPath === undefined) delete process.env.PATH
+    else process.env.PATH = prevPath
+    if (prevRexBlock === undefined) delete process.env.REX_BLOCK
+    else process.env.REX_BLOCK = prevRexBlock
+    if (prevRexServer === undefined) delete process.env.REX_SERVER
+    else process.env.REX_SERVER = prevRexServer
+    if (prevTmux !== undefined) process.env.TMUX = prevTmux
+    if (prevHerdr !== undefined) process.env.HERDR_ENV = prevHerdr
+    if (prevPhux !== undefined) process.env.PHUX_PANE_ID = prevPhux
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
