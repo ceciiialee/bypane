@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { basename } from "node:path"
+import { basename, resolve } from "node:path"
 import {
   type Frame,
   Input,
@@ -306,23 +307,22 @@ export function openActivityEntry(store: WorkspaceStore, surface: ActivitySurfac
   const endLine = entry.file?.lastEndLine ?? entry.child?.endLine ?? entry.row?.endLine
 
   if (filePath && !isMultiGroup) {
-    if (!existsSync(filePath)) {
-      store.setToast(`File not found on disk: ${basename(filePath)}`, "error", 2400)
+    const absPath = resolve(filePath)
+    if (!existsSync(absPath)) {
+      store.setToast(`File not found on disk: ${basename(absPath)}`, "error", 2400)
       return false
     }
-    const base = basename(filePath)
-    const tabId = `file-${base.replace(/[^a-zA-Z0-9._-]/g, "_")}`
-    store.present({
+    const tabId = `file-${createHash("sha256").update(absPath).digest("hex").slice(0, 12)}`
+    const opened = store.present({
       id: tabId,
       kind: "file",
-      title: base,
-      path: filePath,
+      path: absPath,
       highlightStart: startLine,
       highlightEnd: endLine,
       origin: surface.origin,
       focus: true,
     })
-    store.setToast(`Opened ${base}`, "info", 1800)
+    store.setToast(`Opened ${opened.title}`, "info", 1800)
     return true
   }
 

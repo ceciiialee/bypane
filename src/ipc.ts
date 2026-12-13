@@ -58,7 +58,12 @@ function createLineParser(onLine: (line: string) => void): (chunk: Buffer | Uint
   }
 }
 
-export type IpcHandler = (req: IpcRequest) => Promise<IpcResponse> | IpcResponse
+export interface IpcRequestContext {
+  /** Aborted when the client disconnects before the server writes a response. */
+  signal: AbortSignal
+}
+
+export type IpcHandler = (req: IpcRequest, ctx?: IpcRequestContext) => Promise<IpcResponse> | IpcResponse
 
 export interface IpcServerHandle {
   path: string
@@ -74,6 +79,14 @@ export function startIpcServer(session: string, handler: IpcHandler): IpcServerH
   }
 
   const server: Server = createServer((socket: Socket) => {
+    const activeControllers = new Set<AbortController>()
+    const abortAll = () => {
+      for (const ac of activeControllers) {
+        if (!ac.signal.aborted) ac.abort()
+      }
+      activeControllers.clear()
+    }
+
     socket.on(
       "data",
       createLineParser((line) => {
@@ -85,14 +98,18 @@ export function startIpcServer(session: string, handler: IpcHandler): IpcServerH
           socket.write(`${JSON.stringify(errRes)}\n`)
           return
         }
-        Promise.resolve(handler(parsed))
+        const ac = new AbortController()
+        activeControllers.add(ac)
+        Promise.resolve(handler(parsed, { signal: ac.signal }))
           .then((res) => {
-            if (!socket.destroyed) {
+            activeControllers.delete(ac)
+            if (!socket.destroyed && !ac.signal.aborted) {
               socket.write(`${JSON.stringify(res)}\n`)
             }
           })
           .catch((err) => {
-            if (!socket.destroyed) {
+            activeControllers.delete(ac)
+            if (!socket.destroyed && !ac.signal.aborted) {
               const errRes: IpcResponse = {
                 id: parsed.id ?? "",
                 ok: false,
@@ -103,9 +120,8 @@ export function startIpcServer(session: string, handler: IpcHandler): IpcServerH
           })
       }),
     )
-    socket.on("error", () => {
-      // Client disconnected mid-request; ignore cleanly.
-    })
+    socket.on("close", abortAll)
+    socket.on("error", abortAll)
   })
 
   server.listen(path, () => {
@@ -204,7 +220,14 @@ export async function sendIpc(
   options: SendOptions = {},
 ): Promise<IpcResponse> {
   const path = socketPathFor(session)
-  const timeoutMs = options.timeoutMs ?? (req.op === "ask_wait" ? 0 : 5000)
+  const isWait = req.op === "ask_wait" || req.op === "ui_wait" || req.op === "app_wait"
+  const timeoutMs =
+    options.timeoutMs ??
+    (isWait
+      ? req.timeoutMs && req.timeoutMs > 0
+        ? req.timeoutMs + 2000
+        : 0
+      : 5000)
 
   try {
     return await sendOnce(path, req, timeoutMs)

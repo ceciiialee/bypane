@@ -190,14 +190,41 @@ export function formatBytes(bytes: number | undefined): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
+export interface WaitOptions {
+  requestId?: string
+  signal?: AbortSignal
+}
+
 interface AskWaiter {
+  requestId: string
   resolve: (answer: AskAnswer) => void
   timer?: ReturnType<typeof setTimeout>
+  cleanup?: () => void
 }
 
 interface UiWaiter {
+  requestId: string
   resolve: (submission: UiSubmission) => void
   timer?: ReturnType<typeof setTimeout>
+  cleanup?: () => void
+}
+
+export const MAX_LOG_LINES = 5000
+
+function computeDistinctPathTitle(targetPath: string, peerPaths: string[]): string {
+  const targetParts = targetPath.split(/[/\\]+/).filter(Boolean)
+  if (targetParts.length === 0) return basename(targetPath)
+  const peerPartsList = peerPaths.map((p) => p.split(/[/\\]+/).filter(Boolean))
+  for (let depth = 1; depth <= targetParts.length; depth++) {
+    const candidate = targetParts.slice(-depth).join("/")
+    const collides = peerPartsList.some((parts) => parts.slice(-depth).join("/") === candidate)
+    if (!collides) return candidate
+  }
+  return targetParts.join("/")
+}
+
+function capLogLines(lines: string[]): string[] {
+  return lines.length > MAX_LOG_LINES ? lines.slice(-MAX_LOG_LINES) : lines
 }
 
 export class WorkspaceStore {
@@ -206,10 +233,13 @@ export class WorkspaceStore {
   activeId = ""
   toast: { text: string; tone: "info" | "success" | "error"; until: number } | null = null
   private idCounter = 1
+  private requestCounter = 1
   private listeners = new Set<() => void>()
-  private askWaiters = new Map<string, AskWaiter[]>()
-  private uiWaiters = new Map<string, UiWaiter[]>()
-  private appWaiters = new Map<string, UiWaiter[]>()
+  private askWaiters = new Map<string, AskWaiter>()
+  private uiWaiters = new Map<string, UiWaiter>()
+  private appWaiters = new Map<string, UiWaiter>()
+  private autoTitledFiles = new Set<string>()
+  private humanChecklistEdits = new Map<string, Map<string, boolean>>()
 
   constructor(session: string) {
     this.session = session
@@ -271,14 +301,14 @@ export class WorkspaceStore {
     const idx = this.surfaces.findIndex((s) => s.id === targetId)
     if (idx < 0) return false
     const [removed] = this.surfaces.splice(idx, 1)
-    if (removed && removed.kind === "ask" && removed.answer.status === "pending") {
-      this.resolveAskWaiters(removed.id, { status: "cancelled", submittedAt: Date.now() })
-    }
-    if (removed && removed.kind === "ui" && removed.submission.status === "pending") {
-      this.resolveUiWaiters(removed.id, { status: "cancelled", submittedAt: Date.now() })
-    }
-    if (removed && removed.kind === "app" && removed.submission.status === "pending") {
-      this.resolveAppWaiters(removed.id, { status: "cancelled", submittedAt: Date.now() })
+    if (removed) {
+      const now = Date.now()
+      this.cancelAskWaiter(removed.id, "closed", now)
+      this.cancelUiWaiter(removed.id, "closed", now)
+      this.cancelAppWaiter(removed.id, "closed", now)
+      this.autoTitledFiles.delete(removed.id)
+      this.humanChecklistEdits.delete(removed.id)
+      this.refreshAutoFileTitles()
     }
     if (this.activeId === targetId) {
       const next = this.surfaces[Math.min(idx, this.surfaces.length - 1)]
@@ -312,12 +342,47 @@ export class WorkspaceStore {
     return `${prefix}-${this.idCounter++}`
   }
 
+  private nextRequestId(): string {
+    return `req-${this.requestCounter++}`
+  }
+
   present(input: PresentInput): Surface {
     const now = Date.now()
     const existing = input.id ? this.get(input.id) : undefined
     const id = input.id || this.nextId(input.kind)
-    const existingNotes = existing ? existing.notes : []
-    const createdAt = existing ? existing.createdAt : now
+    const incomingPath =
+      input.kind === "file" || input.kind === "image"
+        ? resolve(input.origin?.cwd ?? process.cwd(), input.path)
+        : undefined
+    const compatibleKind = Boolean(
+      existing &&
+        (existing.kind === input.kind ||
+          ((existing.kind === "file" || existing.kind === "image") &&
+            (input.kind === "file" || input.kind === "image"))),
+    )
+    const sameFileTarget =
+      !existing ||
+      (input.kind !== "file" && input.kind !== "image") ||
+      ((existing.kind === "file" || existing.kind === "image") && existing.path === incomingPath)
+    const preserveNotes = compatibleKind && sameFileTarget
+    const existingNotes = preserveNotes && existing ? existing.notes : []
+    const createdAt = existing && preserveNotes ? existing.createdAt : now
+    if (existing && existing.kind !== input.kind) {
+      this.humanChecklistEdits.delete(id)
+    }
+
+    // Supersede any blocking waiter that is being replaced by a new prompt, wait request, or different surface kind.
+    if (existing) {
+      if (this.askWaiters.has(id)) {
+        this.cancelAskWaiter(id, "superseded", now)
+      }
+      if (this.uiWaiters.has(id) && (input.kind !== "ui" || Boolean(input.wait))) {
+        this.cancelUiWaiter(id, "superseded", now)
+      }
+      if (this.appWaiters.has(id) && (input.kind !== "app" || Boolean(input.wait))) {
+        this.cancelAppWaiter(id, "superseded", now)
+      }
+    }
 
     let surface: Surface
     switch (input.kind) {
@@ -360,6 +425,17 @@ export class WorkspaceStore {
       this.surfaces.push(surface)
     }
 
+    if (surface.kind === "file" || surface.kind === "image") {
+      if (!("title" in input) || !input.title) {
+        this.autoTitledFiles.add(surface.id)
+      } else {
+        this.autoTitledFiles.delete(surface.id)
+      }
+      this.refreshAutoFileTitles()
+    } else {
+      this.autoTitledFiles.delete(surface.id)
+    }
+
     const shouldFocus =
       input.focus ??
       (this.surfaces.length === 1 ||
@@ -377,10 +453,26 @@ export class WorkspaceStore {
     return surface
   }
 
+  private refreshAutoFileTitles(): void {
+    const fileSurfaces = this.surfaces.filter(
+      (s): s is FileSurface | ImageSurface => s.kind === "file" || s.kind === "image",
+    )
+    for (const s of fileSurfaces) {
+      if (!this.autoTitledFiles.has(s.id)) continue
+      const peers = fileSurfaces
+        .filter((other) => other.id !== s.id && other.path !== s.path && basename(other.path) === basename(s.path))
+        .map((other) => other.path)
+      s.title = peers.length > 0 ? computeDistinctPathTitle(s.path, peers) : basename(s.path)
+    }
+  }
+
   appendLog(surfaceId: string, lines: string[]): LogSurface | null {
     const existing = this.get(surfaceId)
     if (!existing || existing.kind !== "log") return null
     for (const line of lines) existing.lines.push(line)
+    if (existing.lines.length > MAX_LOG_LINES) {
+      existing.lines.splice(0, existing.lines.length - MAX_LOG_LINES)
+    }
     existing.updatedAt = Date.now()
     if (this.activeId !== existing.id) existing.unread = true
     this.notify()
@@ -437,12 +529,26 @@ export class WorkspaceStore {
   updateChecklist(surfaceId: string, checkedValues: readonly string[]): boolean {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "markdown") return false
+    const prevItems = s.checklist
     const set = new Set<number>()
     for (const v of checkedValues) {
       const n = Number(v)
       if (Number.isInteger(n)) set.add(n)
     }
     const next = applyChecklistState(s.content, set)
+    const labelCounts = new Map<string, number>()
+    for (const item of prevItems) {
+      labelCounts.set(item.text, (labelCounts.get(item.text) ?? 0) + 1)
+    }
+    const edits = this.humanChecklistEdits.get(surfaceId) ?? new Map<string, boolean>()
+    for (let i = 0; i < Math.min(prevItems.length, next.checklist.length); i++) {
+      const before = prevItems[i]!
+      const after = next.checklist[i]!
+      if (before.checked !== after.checked && labelCounts.get(after.text) === 1) {
+        edits.set(after.text, after.checked)
+      }
+    }
+    if (edits.size > 0) this.humanChecklistEdits.set(surfaceId, edits)
     s.content = next.content
     s.checklist = next.checklist
     s.updatedAt = Date.now()
@@ -450,66 +556,161 @@ export class WorkspaceStore {
     return true
   }
 
+  hasAskWaiter(surfaceId: string): boolean {
+    return this.askWaiters.has(surfaceId)
+  }
+
   submitAsk(surfaceId: string, value: string | string[] | boolean): boolean {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "ask") return false
+    const waiter = this.askWaiters.get(surfaceId)
+    const delivered = Boolean(waiter)
+    const requestId = waiter?.requestId ?? s.activeRequestId
     const answer: AskAnswer = {
       status: "submitted",
       value,
       submittedAt: Date.now(),
+      ...(requestId ? { requestId } : {}),
+      delivered,
     }
     s.answer = answer
     s.updatedAt = answer.submittedAt
-    this.resolveAskWaiters(surfaceId, answer)
-    this.setToast(`Submitted: ${s.title}`, "success")
+    if (waiter) {
+      s.callerLost = false
+      s.callerLostReason = undefined
+      this.finishAskWaiter(surfaceId, answer)
+      this.setToast(`Submitted: ${s.title}`, "success")
+    } else if (s.callerLost) {
+      const why = s.callerLostReason === "timeout" ? "timed out" : "disconnected"
+      this.setToast(`Caller ${why} — saved locally ('s' send, 'y' copy)`, "info", 4200)
+    } else {
+      this.setToast(`Saved locally: ${s.title} ('s' send, 'y' copy)`, "info", 3000)
+    }
     return true
   }
 
   cancelAsk(surfaceId: string): boolean {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "ask") return false
-    const answer: AskAnswer = { status: "cancelled", submittedAt: Date.now() }
+    const waiter = this.askWaiters.get(surfaceId)
+    const requestId = waiter?.requestId ?? s.activeRequestId
+    const answer: AskAnswer = {
+      status: "cancelled",
+      submittedAt: Date.now(),
+      ...(requestId ? { requestId } : {}),
+      reason: "user",
+    }
     s.answer = answer
+    s.callerLost = false
+    s.callerLostReason = undefined
     s.updatedAt = answer.submittedAt
-    this.resolveAskWaiters(surfaceId, answer)
+    this.finishAskWaiter(surfaceId, answer)
     this.setToast(`Cancelled: ${s.title}`, "info")
     return true
   }
 
-  waitForAsk(surfaceId: string, timeoutMs?: number): Promise<AskAnswer> {
+  waitForAsk(surfaceId: string, timeoutMs?: number, options?: WaitOptions): Promise<AskAnswer> {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "ask") {
-      return Promise.resolve({ status: "cancelled", submittedAt: Date.now() })
+      return Promise.resolve({
+        status: "cancelled",
+        submittedAt: Date.now(),
+        ...(options?.requestId ? { requestId: options.requestId } : {}),
+        reason: "closed",
+      })
     }
-    if (s.answer.status !== "pending") {
+    if (!options?.requestId && s.answer.status !== "pending") {
       return Promise.resolve(s.answer)
     }
+    if (this.askWaiters.has(surfaceId)) {
+      this.cancelAskWaiter(surfaceId, "superseded", Date.now())
+    }
+    const requestId = options?.requestId || this.nextRequestId()
+    s.activeRequestId = requestId
+    s.callerLost = false
+    s.callerLostReason = undefined
+    s.answer = { status: "pending", requestId }
+
+    if (options?.signal?.aborted) {
+      s.callerLost = true
+      s.callerLostReason = "disconnected"
+      s.updatedAt = Date.now()
+      this.notify()
+      return Promise.resolve({
+        status: "cancelled",
+        submittedAt: Date.now(),
+        requestId,
+        reason: "disconnected",
+      })
+    }
+
     return new Promise<AskAnswer>((resolvePromise) => {
-      const waiter: AskWaiter = { resolve: resolvePromise }
+      const waiter: AskWaiter = { requestId, resolve: resolvePromise }
+      const detach = () => {
+        if (waiter.timer) clearTimeout(waiter.timer)
+        waiter.timer = undefined
+        waiter.cleanup?.()
+        waiter.cleanup = undefined
+      }
       if (timeoutMs && timeoutMs > 0) {
         waiter.timer = setTimeout(() => {
-          const list = this.askWaiters.get(surfaceId)
-          if (list) {
-            const i = list.indexOf(waiter)
-            if (i >= 0) list.splice(i, 1)
+          if (this.askWaiters.get(surfaceId) !== waiter) return
+          this.askWaiters.delete(surfaceId)
+          detach()
+          const cur = this.get(surfaceId)
+          if (cur && cur.kind === "ask" && cur.activeRequestId === requestId) {
+            cur.callerLost = true
+            cur.callerLostReason = "timeout"
+            cur.updatedAt = Date.now()
+            this.notify()
           }
-          resolvePromise({ status: "pending" })
+          resolvePromise({ status: "timeout", requestId, timedOutAt: Date.now() })
         }, timeoutMs)
       }
-      const list = this.askWaiters.get(surfaceId) ?? []
-      list.push(waiter)
-      this.askWaiters.set(surfaceId, list)
+      if (options?.signal) {
+        const onAbort = () => {
+          if (this.askWaiters.get(surfaceId) !== waiter) return
+          this.askWaiters.delete(surfaceId)
+          detach()
+          const cur = this.get(surfaceId)
+          if (cur && cur.kind === "ask" && cur.activeRequestId === requestId) {
+            cur.callerLost = true
+            cur.callerLostReason = "disconnected"
+            cur.updatedAt = Date.now()
+            this.notify()
+          }
+          resolvePromise({
+            status: "cancelled",
+            submittedAt: Date.now(),
+            requestId,
+            reason: "disconnected",
+          })
+        }
+        options.signal.addEventListener("abort", onAbort, { once: true })
+        waiter.cleanup = () => options.signal?.removeEventListener("abort", onAbort)
+      }
+      this.askWaiters.set(surfaceId, waiter)
     })
   }
 
-  private resolveAskWaiters(surfaceId: string, answer: AskAnswer): void {
-    const list = this.askWaiters.get(surfaceId)
-    if (!list) return
+  private finishAskWaiter(surfaceId: string, answer: AskAnswer): void {
+    const w = this.askWaiters.get(surfaceId)
+    if (!w) return
     this.askWaiters.delete(surfaceId)
-    for (const w of list) {
-      if (w.timer) clearTimeout(w.timer)
-      w.resolve(answer)
-    }
+    if (w.timer) clearTimeout(w.timer)
+    w.cleanup?.()
+    w.resolve(answer)
+  }
+
+  private cancelAskWaiter(surfaceId: string, reason: "superseded" | "closed", now: number): void {
+    const w = this.askWaiters.get(surfaceId)
+    if (!w) return
+    this.finishAskWaiter(surfaceId, {
+      status: "cancelled",
+      submittedAt: now,
+      requestId: w.requestId,
+      reason,
+    })
   }
 
   setUiValue(surfaceId: string, key: string, value: unknown): boolean {
@@ -532,72 +733,163 @@ export class WorkspaceStore {
   }
 
   hasUiWaiter(surfaceId: string): boolean {
-    return (this.uiWaiters.get(surfaceId)?.length ?? 0) > 0
+    return this.uiWaiters.has(surfaceId)
   }
 
   submitUi(surfaceId: string, action: string): boolean {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "ui") return false
     const now = Date.now()
+    const waiter = this.uiWaiters.get(surfaceId)
+    const delivered = Boolean(waiter)
+    const requestId = waiter?.requestId ?? s.activeRequestId
     const submission: UiSubmission = {
       status: "submitted",
       action,
       state: { ...s.state },
       submittedAt: now,
+      ...(requestId ? { requestId } : {}),
+      delivered,
     }
     s.submission = submission
     s.lastAction = { action, at: now }
     s.updatedAt = now
-    this.resolveUiWaiters(surfaceId, submission)
-    this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    if (waiter) {
+      s.callerLost = false
+      s.callerLostReason = undefined
+      this.finishUiWaiter(surfaceId, submission)
+      this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    } else if (s.callerLost) {
+      const why = s.callerLostReason === "timeout" ? "timed out" : "disconnected"
+      this.setToast(`Caller ${why} — saved locally ('s' send, 'y' copy)`, "info", 4200)
+    } else {
+      this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    }
     return true
   }
 
   cancelUi(surfaceId: string): boolean {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "ui") return false
-    const submission: UiSubmission = { status: "cancelled", submittedAt: Date.now() }
+    const waiter = this.uiWaiters.get(surfaceId)
+    const requestId = waiter?.requestId ?? s.activeRequestId
+    const submission: UiSubmission = {
+      status: "cancelled",
+      submittedAt: Date.now(),
+      ...(requestId ? { requestId } : {}),
+      reason: "user",
+    }
     s.submission = submission
+    s.callerLost = false
+    s.callerLostReason = undefined
     s.updatedAt = submission.submittedAt
-    this.resolveUiWaiters(surfaceId, submission)
+    this.finishUiWaiter(surfaceId, submission)
     this.setToast(`Cancelled: ${s.title}`, "info")
     return true
   }
 
-  waitForUi(surfaceId: string, timeoutMs?: number): Promise<UiSubmission> {
+  waitForUi(surfaceId: string, timeoutMs?: number, options?: WaitOptions): Promise<UiSubmission> {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "ui") {
-      return Promise.resolve({ status: "cancelled", submittedAt: Date.now() })
+      return Promise.resolve({
+        status: "cancelled",
+        submittedAt: Date.now(),
+        ...(options?.requestId ? { requestId: options.requestId } : {}),
+        reason: "closed",
+      })
     }
-    if (s.submission.status === "submitted" || s.submission.status === "cancelled") {
+    if (!options?.requestId && (s.submission.status === "submitted" || s.submission.status === "cancelled")) {
       return Promise.resolve(s.submission)
     }
+    if (this.uiWaiters.has(surfaceId)) {
+      this.cancelUiWaiter(surfaceId, "superseded", Date.now())
+    }
+    const requestId = options?.requestId || this.nextRequestId()
+    s.activeRequestId = requestId
+    s.callerLost = false
+    s.callerLostReason = undefined
+    s.submission = { status: "pending", requestId }
+
+    if (options?.signal?.aborted) {
+      s.callerLost = true
+      s.callerLostReason = "disconnected"
+      s.updatedAt = Date.now()
+      this.notify()
+      return Promise.resolve({
+        status: "cancelled",
+        submittedAt: Date.now(),
+        requestId,
+        reason: "disconnected",
+      })
+    }
+
     return new Promise<UiSubmission>((resolvePromise) => {
-      const waiter: UiWaiter = { resolve: resolvePromise }
+      const waiter: UiWaiter = { requestId, resolve: resolvePromise }
+      const detach = () => {
+        if (waiter.timer) clearTimeout(waiter.timer)
+        waiter.timer = undefined
+        waiter.cleanup?.()
+        waiter.cleanup = undefined
+      }
       if (timeoutMs && timeoutMs > 0) {
         waiter.timer = setTimeout(() => {
-          const list = this.uiWaiters.get(surfaceId)
-          if (list) {
-            const i = list.indexOf(waiter)
-            if (i >= 0) list.splice(i, 1)
+          if (this.uiWaiters.get(surfaceId) !== waiter) return
+          this.uiWaiters.delete(surfaceId)
+          detach()
+          const cur = this.get(surfaceId)
+          if (cur && cur.kind === "ui" && cur.activeRequestId === requestId) {
+            cur.callerLost = true
+            cur.callerLostReason = "timeout"
+            cur.updatedAt = Date.now()
+            this.notify()
           }
-          resolvePromise({ status: "pending" })
+          resolvePromise({ status: "timeout", requestId, timedOutAt: Date.now() })
         }, timeoutMs)
       }
-      const list = this.uiWaiters.get(surfaceId) ?? []
-      list.push(waiter)
-      this.uiWaiters.set(surfaceId, list)
+      if (options?.signal) {
+        const onAbort = () => {
+          if (this.uiWaiters.get(surfaceId) !== waiter) return
+          this.uiWaiters.delete(surfaceId)
+          detach()
+          const cur = this.get(surfaceId)
+          if (cur && cur.kind === "ui" && cur.activeRequestId === requestId) {
+            cur.callerLost = true
+            cur.callerLostReason = "disconnected"
+            cur.updatedAt = Date.now()
+            this.notify()
+          }
+          resolvePromise({
+            status: "cancelled",
+            submittedAt: Date.now(),
+            requestId,
+            reason: "disconnected",
+          })
+        }
+        options.signal.addEventListener("abort", onAbort, { once: true })
+        waiter.cleanup = () => options.signal?.removeEventListener("abort", onAbort)
+      }
+      this.uiWaiters.set(surfaceId, waiter)
     })
   }
 
-  private resolveUiWaiters(surfaceId: string, submission: UiSubmission): void {
-    const list = this.uiWaiters.get(surfaceId)
-    if (!list) return
+  private finishUiWaiter(surfaceId: string, submission: UiSubmission): void {
+    const w = this.uiWaiters.get(surfaceId)
+    if (!w) return
     this.uiWaiters.delete(surfaceId)
-    for (const w of list) {
-      if (w.timer) clearTimeout(w.timer)
-      w.resolve(submission)
-    }
+    if (w.timer) clearTimeout(w.timer)
+    w.cleanup?.()
+    w.resolve(submission)
+  }
+
+  private cancelUiWaiter(surfaceId: string, reason: "superseded" | "closed", now: number): void {
+    const w = this.uiWaiters.get(surfaceId)
+    if (!w) return
+    this.finishUiWaiter(surfaceId, {
+      status: "cancelled",
+      submittedAt: now,
+      requestId: w.requestId,
+      reason,
+    })
   }
 
   setAppState(surfaceId: string, nextState: Record<string, unknown>, customSummary?: string): boolean {
@@ -638,7 +930,7 @@ export class WorkspaceStore {
   }
 
   hasAppWaiter(surfaceId: string): boolean {
-    return (this.appWaiters.get(surfaceId)?.length ?? 0) > 0
+    return this.appWaiters.has(surfaceId)
   }
 
   submitApp(surfaceId: string, action: string, state?: Record<string, unknown>): boolean {
@@ -646,64 +938,155 @@ export class WorkspaceStore {
     if (!s || s.kind !== "app") return false
     if (state) s.state = { ...state }
     const now = Date.now()
+    const waiter = this.appWaiters.get(surfaceId)
+    const delivered = Boolean(waiter)
+    const requestId = waiter?.requestId ?? s.activeRequestId
     const submission: UiSubmission = {
       status: "submitted",
       action,
       state: { ...s.state },
       submittedAt: now,
+      ...(requestId ? { requestId } : {}),
+      delivered,
     }
     s.submission = submission
     s.updatedAt = now
-    this.resolveAppWaiters(surfaceId, submission)
-    this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    if (waiter) {
+      s.callerLost = false
+      s.callerLostReason = undefined
+      this.finishAppWaiter(surfaceId, submission)
+      this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    } else if (s.callerLost) {
+      const why = s.callerLostReason === "timeout" ? "timed out" : "disconnected"
+      this.setToast(`Caller ${why} — saved locally ('s' send, 'y' copy)`, "info", 4200)
+    } else {
+      this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    }
     return true
   }
 
   cancelApp(surfaceId: string): boolean {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "app") return false
-    const submission: UiSubmission = { status: "cancelled", submittedAt: Date.now() }
+    const waiter = this.appWaiters.get(surfaceId)
+    const requestId = waiter?.requestId ?? s.activeRequestId
+    const submission: UiSubmission = {
+      status: "cancelled",
+      submittedAt: Date.now(),
+      ...(requestId ? { requestId } : {}),
+      reason: "user",
+    }
     s.submission = submission
+    s.callerLost = false
+    s.callerLostReason = undefined
     s.updatedAt = submission.submittedAt
-    this.resolveAppWaiters(surfaceId, submission)
+    this.finishAppWaiter(surfaceId, submission)
     this.setToast(`Cancelled: ${s.title}`, "info")
     return true
   }
 
-  waitForApp(surfaceId: string, timeoutMs?: number): Promise<UiSubmission> {
+  waitForApp(surfaceId: string, timeoutMs?: number, options?: WaitOptions): Promise<UiSubmission> {
     const s = this.get(surfaceId)
     if (!s || s.kind !== "app") {
-      return Promise.resolve({ status: "cancelled", submittedAt: Date.now() })
+      return Promise.resolve({
+        status: "cancelled",
+        submittedAt: Date.now(),
+        ...(options?.requestId ? { requestId: options.requestId } : {}),
+        reason: "closed",
+      })
     }
-    if (s.submission.status === "submitted" || s.submission.status === "cancelled") {
+    if (!options?.requestId && (s.submission.status === "submitted" || s.submission.status === "cancelled")) {
       return Promise.resolve(s.submission)
     }
+    if (this.appWaiters.has(surfaceId)) {
+      this.cancelAppWaiter(surfaceId, "superseded", Date.now())
+    }
+    const requestId = options?.requestId || this.nextRequestId()
+    s.activeRequestId = requestId
+    s.callerLost = false
+    s.callerLostReason = undefined
+    s.submission = { status: "pending", requestId }
+
+    if (options?.signal?.aborted) {
+      s.callerLost = true
+      s.callerLostReason = "disconnected"
+      s.updatedAt = Date.now()
+      this.notify()
+      return Promise.resolve({
+        status: "cancelled",
+        submittedAt: Date.now(),
+        requestId,
+        reason: "disconnected",
+      })
+    }
+
     return new Promise<UiSubmission>((resolvePromise) => {
-      const waiter: UiWaiter = { resolve: resolvePromise }
+      const waiter: UiWaiter = { requestId, resolve: resolvePromise }
+      const detach = () => {
+        if (waiter.timer) clearTimeout(waiter.timer)
+        waiter.timer = undefined
+        waiter.cleanup?.()
+        waiter.cleanup = undefined
+      }
       if (timeoutMs && timeoutMs > 0) {
         waiter.timer = setTimeout(() => {
-          const list = this.appWaiters.get(surfaceId)
-          if (list) {
-            const i = list.indexOf(waiter)
-            if (i >= 0) list.splice(i, 1)
+          if (this.appWaiters.get(surfaceId) !== waiter) return
+          this.appWaiters.delete(surfaceId)
+          detach()
+          const cur = this.get(surfaceId)
+          if (cur && cur.kind === "app" && cur.activeRequestId === requestId) {
+            cur.callerLost = true
+            cur.callerLostReason = "timeout"
+            cur.updatedAt = Date.now()
+            this.notify()
           }
-          resolvePromise({ status: "pending" })
+          resolvePromise({ status: "timeout", requestId, timedOutAt: Date.now() })
         }, timeoutMs)
       }
-      const list = this.appWaiters.get(surfaceId) ?? []
-      list.push(waiter)
-      this.appWaiters.set(surfaceId, list)
+      if (options?.signal) {
+        const onAbort = () => {
+          if (this.appWaiters.get(surfaceId) !== waiter) return
+          this.appWaiters.delete(surfaceId)
+          detach()
+          const cur = this.get(surfaceId)
+          if (cur && cur.kind === "app" && cur.activeRequestId === requestId) {
+            cur.callerLost = true
+            cur.callerLostReason = "disconnected"
+            cur.updatedAt = Date.now()
+            this.notify()
+          }
+          resolvePromise({
+            status: "cancelled",
+            submittedAt: Date.now(),
+            requestId,
+            reason: "disconnected",
+          })
+        }
+        options.signal.addEventListener("abort", onAbort, { once: true })
+        waiter.cleanup = () => options.signal?.removeEventListener("abort", onAbort)
+      }
+      this.appWaiters.set(surfaceId, waiter)
     })
   }
 
-  private resolveAppWaiters(surfaceId: string, submission: UiSubmission): void {
-    const list = this.appWaiters.get(surfaceId)
-    if (!list) return
+  private finishAppWaiter(surfaceId: string, submission: UiSubmission): void {
+    const w = this.appWaiters.get(surfaceId)
+    if (!w) return
     this.appWaiters.delete(surfaceId)
-    for (const w of list) {
-      if (w.timer) clearTimeout(w.timer)
-      w.resolve(submission)
-    }
+    if (w.timer) clearTimeout(w.timer)
+    w.cleanup?.()
+    w.resolve(submission)
+  }
+
+  private cancelAppWaiter(surfaceId: string, reason: "superseded" | "closed", now: number): void {
+    const w = this.appWaiters.get(surfaceId)
+    if (!w) return
+    this.finishAppWaiter(surfaceId, {
+      status: "cancelled",
+      submittedAt: now,
+      requestId: w.requestId,
+      reason,
+    })
   }
 
   private buildMarkdown(
@@ -713,12 +1096,36 @@ export class WorkspaceStore {
     createdAt: number,
     now: number,
   ): MarkdownSurface {
+    if (input.resetChecklist) {
+      this.humanChecklistEdits.delete(id)
+    }
+    let content = input.content
+    let checklist = extractChecklist(content)
+    const edits = this.humanChecklistEdits.get(id)
+    if (edits && edits.size > 0 && checklist.length > 0) {
+      const counts = new Map<string, number>()
+      for (const item of checklist) {
+        counts.set(item.text, (counts.get(item.text) ?? 0) + 1)
+      }
+      const checkedIndexes = new Set<number>()
+      let changed = false
+      for (const item of checklist) {
+        const overridden = counts.get(item.text) === 1 && edits.has(item.text) ? edits.get(item.text)! : item.checked
+        if (overridden !== item.checked) changed = true
+        if (overridden) checkedIndexes.add(item.index)
+      }
+      if (changed) {
+        const applied = applyChecklistState(content, checkedIndexes)
+        content = applied.content
+        checklist = applied.checklist
+      }
+    }
     return {
       id,
       kind: "markdown",
       title: input.title || "Document",
-      content: input.content,
-      checklist: extractChecklist(input.content),
+      content,
+      checklist,
       origin: input.origin,
       notes,
       unread: false,
@@ -930,7 +1337,7 @@ export class WorkspaceStore {
     now: number,
   ): LogSurface {
     const prev = existing && existing.kind === "log" ? existing : undefined
-    const lines = input.append && prev ? [...prev.lines, ...input.lines] : [...input.lines]
+    const lines = capLogLines(input.append && prev ? [...prev.lines, ...input.lines] : [...input.lines])
     return {
       id,
       kind: "log",
@@ -1008,10 +1415,11 @@ export class WorkspaceStore {
     }
     collectUiDefaults(root, state)
 
+    const keepWaitingState = !input.wait && Boolean(prev && (this.uiWaiters.has(id) || prev.submission.status !== "idle"))
     const submission: UiSubmission = input.wait
       ? { status: "pending" }
-      : prev && prev.submission.status !== "idle"
-        ? prev.submission
+      : keepWaitingState
+        ? prev!.submission
         : { status: "idle" }
 
     return {
@@ -1022,6 +1430,9 @@ export class WorkspaceStore {
       state,
       lastAction: prev?.lastAction,
       submission,
+      activeRequestId: input.wait ? undefined : keepWaitingState ? prev?.activeRequestId : undefined,
+      callerLost: input.wait ? false : keepWaitingState ? prev?.callerLost : false,
+      callerLostReason: input.wait ? undefined : keepWaitingState ? prev?.callerLostReason : undefined,
       origin: input.origin,
       notes,
       unread: false,
@@ -1052,10 +1463,11 @@ export class WorkspaceStore {
       ? { ...prev!.state, ...(input.state ?? {}) }
       : { ...(input.state ?? {}) }
 
+    const keepAppWaitState = !input.wait && Boolean(prev && (this.appWaiters.has(id) || (prev.submission.status !== "idle" && stateOnlyUpdate)))
     const submission: UiSubmission = input.wait
       ? { status: "pending" }
-      : prev && prev.submission.status !== "idle" && stateOnlyUpdate
-        ? prev.submission
+      : keepAppWaitState
+        ? prev!.submission
         : { status: "idle" }
 
     const defaultTitle = entryPath ? basename(entryPath) : "Custom App"
@@ -1073,6 +1485,9 @@ export class WorkspaceStore {
       hints: stateOnlyUpdate ? prev?.hints : undefined,
       captureKeys: stateOnlyUpdate ? prev?.captureKeys : undefined,
       submission,
+      activeRequestId: input.wait ? undefined : keepAppWaitState ? prev?.activeRequestId : undefined,
+      callerLost: input.wait ? false : keepAppWaitState ? prev?.callerLost : false,
+      callerLostReason: input.wait ? undefined : keepAppWaitState ? prev?.callerLostReason : undefined,
       runtimeStatus: stateOnlyUpdate ? prev!.runtimeStatus : "starting",
       runtimeError: stateOnlyUpdate ? prev?.runtimeError : undefined,
       origin: input.origin ?? prev?.origin,
@@ -1154,6 +1569,101 @@ export class WorkspaceStore {
                   })()
                 : undefined,
     }))
+  }
+
+  /** Compact receipt returned by `present` calls so MCP/CLI callers do not echo whole files or documents back into context. */
+  serializeReceipt(surface: Surface): Record<string, unknown> {
+    const base: Record<string, unknown> = {
+      id: surface.id,
+      kind: surface.kind,
+      title: surface.title,
+      active: surface.id === this.activeId,
+      notesCount: surface.notes.length,
+      updatedAt: surface.updatedAt,
+    }
+    switch (surface.kind) {
+      case "markdown": {
+        const checked = surface.checklist.filter((c) => c.checked).length
+        return {
+          ...base,
+          bytes: Buffer.byteLength(surface.content, "utf8"),
+          lines: surface.content ? surface.content.split(/\r?\n/).length : 0,
+          ...(surface.checklist.length > 0
+            ? { checklist: { checked, total: surface.checklist.length } }
+            : {}),
+        }
+      }
+      case "file":
+        return {
+          ...base,
+          path: surface.path,
+          binary: surface.binary,
+          ...(surface.sizeBytes !== undefined ? { sizeBytes: surface.sizeBytes } : {}),
+          ...(surface.content !== undefined ? { lines: surface.content.split(/\r?\n/).length } : {}),
+          ...(surface.highlightStart !== undefined ? { highlightStart: surface.highlightStart } : {}),
+          ...(surface.highlightEnd !== undefined ? { highlightEnd: surface.highlightEnd } : {}),
+        }
+      case "image":
+        return {
+          ...base,
+          path: surface.path,
+          ...(surface.width !== undefined ? { width: surface.width } : {}),
+          ...(surface.height !== undefined ? { height: surface.height } : {}),
+          ...(surface.sizeBytes !== undefined ? { sizeBytes: surface.sizeBytes } : {}),
+          hasPixels: Boolean(surface.rgba),
+          ...(surface.error ? { error: surface.error } : {}),
+        }
+      case "table":
+        return {
+          ...base,
+          rowCount: surface.rows.length,
+          columnCount: surface.columns.length,
+        }
+      case "chart":
+        return {
+          ...base,
+          seriesCount: surface.series.length,
+          ...(surface.unit ? { unit: surface.unit } : {}),
+        }
+      case "log":
+        return {
+          ...base,
+          lineCount: surface.lines.length,
+        }
+      case "ask":
+        return {
+          ...base,
+          mode: surface.mode,
+          status: surface.answer.status,
+          ...(surface.activeRequestId ? { requestId: surface.activeRequestId } : {}),
+        }
+      case "ui":
+        return {
+          ...base,
+          status: surface.submission.status,
+          stateKeys: Object.keys(surface.state),
+          ...(surface.activeRequestId ? { requestId: surface.activeRequestId } : {}),
+        }
+      case "app":
+        return {
+          ...base,
+          ...(surface.entryPath ? { entryPath: surface.entryPath } : {}),
+          revision: surface.revision,
+          stateRevision: surface.stateRevision,
+          runtimeStatus: surface.runtimeStatus,
+          status: surface.submission.status,
+          ...(surface.activeRequestId ? { requestId: surface.activeRequestId } : {}),
+        }
+      case "activity": {
+        const agg = aggregateActivity(surface.events)
+        return {
+          ...base,
+          eventCount: surface.events.length,
+          stats: agg.stats,
+          activityMode: agg.stats.hooksActive ? "hooks" : "agent",
+        }
+      }
+    }
   }
 
   serializeSurface(surface: Surface): Record<string, unknown> {

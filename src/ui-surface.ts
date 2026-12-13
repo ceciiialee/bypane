@@ -324,19 +324,40 @@ export function drawUiSurface(
   if (showStatusRow && statusRow) {
     const sub = surface.submission
     if (sub.status === "pending") {
-      text(frame, statusRow.x, statusRow.y, "● ACTION REQUIRED", { fg: "#f5a623", bold: true }, statusRow)
+      if (surface.callerLost) {
+        const label = surface.callerLostReason === "timeout" ? "○ CALLER TIMED OUT" : "○ CALLER DISCONNECTED"
+        const x1 = text(frame, statusRow.x, statusRow.y, label, { fg: "#f5a623", bold: true }, statusRow)
+        text(frame, x1 + 2, statusRow.y, "Submit saves locally ('s' send, 'y' copy)", frame.theme.muted, statusRow)
+      } else {
+        text(frame, statusRow.x, statusRow.y, "● ACTION REQUIRED", { fg: "#f5a623", bold: true }, statusRow)
+        text(
+          frame,
+          statusRow.x + 19,
+          statusRow.y,
+          "Adjust controls, then press Submit (or 's' to push draft)",
+          frame.theme.muted,
+          statusRow,
+        )
+      }
+    } else if (sub.status === "submitted") {
+      const savedLocally = sub.delivered === false && Boolean(surface.callerLost)
+      const badge = savedLocally ? `✓ SAVED LOCALLY (${sub.action})` : `✓ SUBMITTED (${sub.action})`
+      const x1 = text(
+        frame,
+        statusRow.x,
+        statusRow.y,
+        badge,
+        savedLocally ? { fg: "#f5a623", bold: true } : frame.theme.success,
+        statusRow,
+      )
       text(
         frame,
-        statusRow.x + 19,
+        x1 + 2,
         statusRow.y,
-        "Adjust controls, then press Submit (or 's' to push draft)",
+        savedLocally ? "Caller gone · press 's' to send or 'y' to copy" : "Tweak controls and resubmit anytime",
         frame.theme.muted,
         statusRow,
       )
-    } else if (sub.status === "submitted") {
-      const badge = `✓ SUBMITTED (${sub.action})`
-      const x1 = text(frame, statusRow.x, statusRow.y, badge, frame.theme.success, statusRow)
-      text(frame, x1 + 2, statusRow.y, "Tweak controls and resubmit anytime", frame.theme.muted, statusRow)
     } else if (sub.status === "cancelled") {
       text(frame, statusRow.x, statusRow.y, "× CANCELLED", frame.theme.destructive, statusRow)
     }
@@ -854,8 +875,9 @@ function renderNode(
             }
             if (isSubmit) {
               const hadWaiter = store.hasUiWaiter(surface.id)
+              const wasCallerLost = Boolean(surface.callerLost)
               store.submitUi(surface.id, node.action)
-              if (!hadWaiter) {
+              if (!hadWaiter && !wasCallerLost) {
                 caches.onUiSubmit?.(frame, surface)
               }
             } else {

@@ -358,27 +358,18 @@ export function createBypaneUi(
 
   function badgeText(surface: Surface): string {
     if (surface.kind === "ask") {
-      return surface.answer.status === "pending"
-        ? "● "
-        : surface.answer.status === "submitted"
-          ? "✓ "
-          : "× "
+      if (surface.answer.status === "pending") return surface.callerLost ? "○ " : "● "
+      return surface.answer.status === "submitted" ? "✓ " : "× "
     }
     if (surface.kind === "ui" && surface.submission.status !== "idle") {
-      return surface.submission.status === "pending"
-        ? "● "
-        : surface.submission.status === "submitted"
-          ? "✓ "
-          : "× "
+      if (surface.submission.status === "pending") return surface.callerLost ? "○ " : "● "
+      return surface.submission.status === "submitted" ? "✓ " : "× "
     }
     if (surface.kind === "app") {
       if (surface.runtimeStatus === "error") return "! "
       if (surface.submission.status !== "idle") {
-        return surface.submission.status === "pending"
-          ? "● "
-          : surface.submission.status === "submitted"
-            ? "✓ "
-            : "× "
+        if (surface.submission.status === "pending") return surface.callerLost ? "○ " : "● "
+        return surface.submission.status === "submitted" ? "✓ " : "× "
       }
     }
     if (surface.kind === "activity") {
@@ -1005,17 +996,27 @@ export function createBypaneUi(
     if (pad.rows < 4 || pad.columns < 12) return
 
     const isPending = surface.answer.status === "pending"
+    const isSavedLocally =
+      surface.answer.status === "submitted" && surface.answer.delivered === false && Boolean(surface.callerLost)
     const badge =
       surface.answer.status === "pending"
-        ? "● ACTION REQUIRED"
+        ? surface.callerLost
+          ? surface.callerLostReason === "timeout"
+            ? "○ CALLER TIMED OUT"
+            : "○ CALLER DISCONNECTED"
+          : "● ACTION REQUIRED"
         : surface.answer.status === "submitted"
-          ? "✓ ANSWERED"
+          ? isSavedLocally
+            ? "✓ SAVED LOCALLY"
+            : "✓ ANSWERED"
           : "× CANCELLED"
     const badgeStyle: StyleInput =
       surface.answer.status === "pending"
-        ? { fg: "#f5a623", bold: true }
+        ? { fg: surface.callerLost ? "#98a4bc" : "#f5a623", bold: true }
         : surface.answer.status === "submitted"
-          ? frame.theme.success
+          ? isSavedLocally
+            ? { fg: "#f5a623", bold: true }
+            : frame.theme.success
           : frame.theme.destructive
 
     const md = getMarkdown(frame)
@@ -1053,8 +1054,12 @@ export function createBypaneUi(
     if (widgetArea && widgetArea.rows > 0) {
       if (surface.mode === "select" || surface.mode === "confirm") {
         const hint = isPending
-          ? "↑/↓ move · Enter submit · Esc cancel"
-          : "Answered (press Enter again to update)"
+          ? surface.callerLost
+            ? "Caller gone · Enter saves locally ('s' send, 'y' copy) · Esc cancel"
+            : "↑/↓ move · Enter submit · Esc cancel"
+          : isSavedLocally
+            ? "Saved locally (caller gone) · press 's' to send or 'y' to copy"
+            : "Answered (press Enter again to update)"
         text(frame, widgetArea.x, widgetArea.y, hint, frame.theme.muted, widgetArea)
         const listRect: Rect = {
           x: widgetArea.x,
@@ -1158,19 +1163,40 @@ export function createBypaneUi(
     if (showStatusRow && statusRow) {
       const sub = surface.submission
       if (sub.status === "pending") {
-        text(frame, statusRow.x + 1, statusRow.y, "● ACTION REQUIRED", { fg: "#f5a623", bold: true }, statusRow)
+        if (surface.callerLost) {
+          const label = surface.callerLostReason === "timeout" ? "○ CALLER TIMED OUT" : "○ CALLER DISCONNECTED"
+          const x1 = text(frame, statusRow.x + 1, statusRow.y, label, { fg: "#f5a623", bold: true }, statusRow)
+          text(frame, x1 + 2, statusRow.y, "Submit saves locally ('s' send, 'y' copy)", frame.theme.muted, statusRow)
+        } else {
+          text(frame, statusRow.x + 1, statusRow.y, "● ACTION REQUIRED", { fg: "#f5a623", bold: true }, statusRow)
+          text(
+            frame,
+            statusRow.x + 20,
+            statusRow.y,
+            "Interact below to submit (Esc cancels)",
+            frame.theme.muted,
+            statusRow,
+          )
+        }
+      } else if (sub.status === "submitted") {
+        const savedLocally = sub.delivered === false && Boolean(surface.callerLost)
+        const badge = savedLocally ? `✓ SAVED LOCALLY (${sub.action})` : `✓ SUBMITTED (${sub.action})`
+        const x1 = text(
+          frame,
+          statusRow.x + 1,
+          statusRow.y,
+          badge,
+          savedLocally ? { fg: "#f5a623", bold: true } : frame.theme.success,
+          statusRow,
+        )
         text(
           frame,
-          statusRow.x + 20,
+          x1 + 2,
           statusRow.y,
-          "Interact below to submit (Esc cancels)",
+          savedLocally ? "Caller gone · press 's' to send or 'y' to copy" : "Interact and resubmit anytime",
           frame.theme.muted,
           statusRow,
         )
-      } else if (sub.status === "submitted") {
-        const badge = `✓ SUBMITTED (${sub.action})`
-        const x1 = text(frame, statusRow.x + 1, statusRow.y, badge, frame.theme.success, statusRow)
-        text(frame, x1 + 2, statusRow.y, "Interact and resubmit anytime", frame.theme.muted, statusRow)
       } else if (sub.status === "cancelled") {
         text(frame, statusRow.x + 1, statusRow.y, "× CANCELLED", frame.theme.destructive, statusRow)
       }

@@ -135,9 +135,10 @@ export interface AskOption {
 }
 
 export type AskAnswer =
-  | { status: "pending" }
-  | { status: "submitted"; value: string | string[] | boolean; submittedAt: number }
-  | { status: "cancelled"; submittedAt: number }
+  | { status: "pending"; requestId?: string }
+  | { status: "submitted"; value: string | string[] | boolean; submittedAt: number; requestId?: string; delivered?: boolean }
+  | { status: "cancelled"; submittedAt: number; requestId?: string; reason?: "user" | "superseded" | "closed" | "disconnected" }
+  | { status: "timeout"; requestId?: string; timedOutAt: number }
 
 export interface AskSurface extends SurfaceBase {
   kind: "ask"
@@ -154,6 +155,11 @@ export interface AskSurface extends SurfaceBase {
   draftMulti: string[]
   draftText: string
   answer: AskAnswer
+  /** Active blocking request ID if a caller is waiting (or was last waiting). */
+  activeRequestId?: string
+  /** True when a blocking caller timed out or disconnected before the user submitted. */
+  callerLost?: boolean
+  callerLostReason?: "timeout" | "disconnected"
 }
 
 export type UiCanvasShape =
@@ -286,9 +292,10 @@ export type UiNode =
 
 export type UiSubmission =
   | { status: "idle" }
-  | { status: "pending" }
-  | { status: "submitted"; action: string; state: Record<string, unknown>; submittedAt: number }
-  | { status: "cancelled"; submittedAt: number }
+  | { status: "pending"; requestId?: string }
+  | { status: "submitted"; action: string; state: Record<string, unknown>; submittedAt: number; requestId?: string; delivered?: boolean }
+  | { status: "cancelled"; submittedAt: number; requestId?: string; reason?: "user" | "superseded" | "closed" | "disconnected" }
+  | { status: "timeout"; requestId?: string; timedOutAt: number }
 
 export interface UiSurface extends SurfaceBase {
   kind: "ui"
@@ -297,6 +304,9 @@ export interface UiSurface extends SurfaceBase {
   /** Last non-submit button action clicked by the human. */
   lastAction?: { action: string; at: number }
   submission: UiSubmission
+  activeRequestId?: string
+  callerLost?: boolean
+  callerLostReason?: "timeout" | "disconnected"
 }
 
 export interface AppSurface extends SurfaceBase {
@@ -319,6 +329,9 @@ export interface AppSurface extends SurfaceBase {
   captureKeys?: boolean
   /** Human-triggered submission via `ctx.submit(action, state?)`. */
   submission: UiSubmission
+  activeRequestId?: string
+  callerLost?: boolean
+  callerLostReason?: "timeout" | "disconnected"
   /** Current worker lifecycle status. */
   runtimeStatus: "starting" | "running" | "error" | "exited"
   /** Last compile or runtime error message from the isolated worker. */
@@ -353,6 +366,8 @@ export interface PresentMarkdownInput {
   kind: "markdown"
   title: string
   content: string
+  /** When true, clears preserved human checklist edits and applies incoming checkbox states verbatim. */
+  resetChecklist?: boolean
   origin?: SurfaceOrigin
   focus?: boolean
 }

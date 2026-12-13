@@ -9,7 +9,7 @@ import {
 } from "./activity.ts"
 import { loadConfig, saveConfig } from "./config.ts"
 import { sendIpc, socketPathFor } from "./ipc.ts"
-import { detectCallerOrigin } from "./multiplexer.ts"
+import { detectCallerOrigin, inspectSessionDiagnostics } from "./multiplexer.ts"
 import type { IpcRequest, PresentAppInput, PresentAskInput, PresentInput, PresentUiInput, UiNode } from "./types.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -19,9 +19,9 @@ function readPackageVersion(): string {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
       version?: string
     }
-    return typeof pkg.version === "string" ? pkg.version : "0.6.0"
+    return typeof pkg.version === "string" ? pkg.version : "0.6.1"
   } catch {
-    return "0.6.0"
+    return "0.6.1"
   }
 }
 
@@ -48,6 +48,10 @@ const TOOLS: McpToolDef[] = [
         title: { type: "string", description: "Short tab title." },
         focus: { type: "boolean", description: "Whether to focus this tab (default true for new tabs)." },
         content: { type: "string", description: "Markdown or inline text content (for kind=markdown or file)." },
+        resetChecklist: {
+          type: "boolean",
+          description: "For kind=markdown: clear preserved human checkbox edits and apply incoming checklist states verbatim.",
+        },
         path: { type: "string", description: "File, image, or .ts/.js app module path (for kind=file, image, or app)." },
         code: { type: "string", description: "Inline TypeScript/JavaScript tui-sdk app source (for kind=app)." },
         caption: { type: "string", description: "Optional caption (for kind=image or chart)." },
@@ -239,7 +243,8 @@ const TOOLS: McpToolDef[] = [
   },
   {
     name: "bypane_list",
-    description: "List all open surfaces/tabs in the user's bypane workspace.",
+    description:
+      "List all open surfaces/tabs in the user's bypane workspace along with session/host/origin diagnostics (never errors if no pane is running yet).",
     inputSchema: { type: "object", properties: {} },
     annotations: { readOnlyHint: true, destructiveHint: false },
   },
@@ -559,7 +564,58 @@ export async function handleMcpToolCall(
       ipcReq = { id: reqId, op: "present", payload }
     }
   } else if (toolName === "bypane_list") {
-    ipcReq = { id: reqId, op: "list" }
+    const diag = inspectSessionDiagnostics(session)
+    const sockPath = socketPathFor(session)
+    const socketExists = existsSync(sockPath)
+    if (!socketExists) {
+      return {
+        text: JSON.stringify(
+          {
+            session,
+            running: false,
+            surfaces: [],
+            diagnostics: { ...diag, socketPath: sockPath, socketExists: false, connected: false },
+          },
+          null,
+          2,
+        ),
+        isError: false,
+      }
+    }
+    try {
+      const res = await sendIpc(session, { id: reqId, op: "list" }, { autoDock: false })
+      if (!res.ok) {
+        return { text: res.error || "bypane error", isError: true }
+      }
+      const data = isObj(res.data) ? res.data : {}
+      return {
+        text: JSON.stringify(
+          {
+            ...data,
+            running: true,
+            diagnostics: { ...diag, socketPath: sockPath, socketExists: true, connected: true },
+          },
+          null,
+          2,
+        ),
+        isError: false,
+      }
+    } catch (err) {
+      return {
+        text: JSON.stringify(
+          {
+            session,
+            running: false,
+            surfaces: [],
+            error: (err as Error).message,
+            diagnostics: { ...diag, socketPath: sockPath, socketExists, connected: false },
+          },
+          null,
+          2,
+        ),
+        isError: false,
+      }
+    }
   } else if (toolName === "bypane_state") {
     ipcReq = {
       id: reqId,

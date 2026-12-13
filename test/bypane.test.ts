@@ -1,12 +1,14 @@
 import assert from "node:assert/strict"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { PassThrough } from "node:stream"
 import { test } from "node:test"
 import { createTestApp } from "tui"
 import { createAgent } from "tui/agent"
 import { selectPrompt } from "tui/prompt"
-import { createIpcHandler } from "../src/cli.ts"
+import { createIpcHandler, streamReadableToLog } from "../src/cli.ts"
 import {
   activityAutoOpenedPathFor,
   activitySpoolPathFor,
@@ -34,6 +36,7 @@ import {
   detectGhosttyIdentity,
   detectHerdrIdentity,
   focusOriginPane,
+  inspectSessionDiagnostics,
   resolveSessionKey,
   sendToOriginPane,
   setGhosttyScriptRunner,
@@ -41,7 +44,8 @@ import {
 import { decodePng, isPngBuffer } from "../src/png.ts"
 import { runHooksSubcommand, runSetupWizard } from "../src/setup.ts"
 import { BYPANE_SKILL_MD, discoverSkillTargets, installSkillTo, removeSkillFrom } from "../src/skill.ts"
-import { WorkspaceStore } from "../src/state.ts"
+import { MAX_LOG_LINES, WorkspaceStore } from "../src/state.ts"
+import { openActivityEntry } from "../src/activity-surface.ts"
 import { bypaneTheme, createBypaneUi } from "../src/ui.ts"
 
 // Keep tests hermetic when run inside a real Ghostty or Rex: never probe or split the developer's terminal.
@@ -1836,5 +1840,600 @@ test("socketPathFor caps Unix socket paths at MAX_SOCKET_PATH_BYTES", async () =
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("Concurrent blocking ask/ui waits tie each submission to its own requestId and allow live non-blocking state updates", async () => {
+  const session = `bypane-test-reqid-${process.pid}`
+  const store = new WorkspaceStore(session)
+  const ui = createBypaneUi(store, "/tmp/test.sock")
+  const app = createTestApp({ columns: 80, rows: 24, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const driver = createAgent(app, { allow: ui.allowAgentStep })
+  const server = startIpcServer(
+    session,
+    createIpcHandler(
+      store,
+      () => driver,
+      () => {
+        app.frame.redraw()
+        app.settle()
+      },
+    ),
+  )
+
+  try {
+    // 1. Two concurrent ask_wait calls sharing the same tab ID:
+    // the second replaces the tab and immediately supersedes the first caller instead of resolving both.
+    const firstAsk = sendIpc(
+      session,
+      {
+        id: "ask-req-1",
+        op: "ask_wait",
+        payload: {
+          id: "pick",
+          kind: "ask",
+          title: "Fruit",
+          mode: "select",
+          prompt: "Choose fruit",
+          options: ["apple", "pear"],
+        },
+        timeoutMs: 3000,
+      },
+      { autoDock: false },
+    )
+    await waitForCondition(() => store.get("pick")?.kind === "ask" && store.hasAskWaiter("pick"))
+
+    const secondAsk = sendIpc(
+      session,
+      {
+        id: "ask-req-2",
+        op: "ask_wait",
+        payload: {
+          id: "pick",
+          kind: "ask",
+          title: "Color",
+          mode: "select",
+          prompt: "Choose color",
+          options: ["blue", "red"],
+        },
+        timeoutMs: 3000,
+      },
+      { autoDock: false },
+    )
+
+    const res1 = await firstAsk
+    assert.equal(res1.ok, true)
+    const d1 = res1.data as { requestId: string; answer: { status: string; reason?: string; requestId?: string } }
+    assert.equal(d1.requestId, "ask-req-1")
+    assert.equal(d1.answer.status, "cancelled")
+    assert.equal(d1.answer.reason, "superseded")
+    assert.equal(d1.answer.requestId, "ask-req-1")
+
+    await waitForCondition(() => {
+      const s = store.get("pick")
+      return Boolean(s && s.kind === "ask" && s.activeRequestId === "ask-req-2")
+    })
+    // Press Enter once -> only caller #2 gets "blue".
+    app.press("enter")
+    const res2 = await secondAsk
+    assert.equal(res2.ok, true)
+    const d2 = res2.data as {
+      requestId: string
+      answer: { status: string; value?: string; delivered?: boolean; requestId?: string }
+    }
+    assert.equal(d2.requestId, "ask-req-2")
+    assert.equal(d2.answer.status, "submitted")
+    assert.equal(d2.answer.value, "blue")
+    assert.equal(d2.answer.delivered, true)
+    assert.equal(d2.answer.requestId, "ask-req-2")
+
+    // 2. Non-blocking state update to a running ui_wait keeps the active waiter alive.
+    const uiWait = sendIpc(
+      session,
+      {
+        id: "ui-req-1",
+        op: "ui_wait",
+        payload: {
+          id: "tuner",
+          kind: "ui",
+          title: "Tuner",
+          state: { workers: 2 },
+          root: {
+            type: "col",
+            children: [
+              { type: "text", content: "Workers: {{workers}}" },
+              { type: "button", action: "apply", label: "Apply", submit: true },
+            ],
+          },
+          wait: true,
+        },
+        timeoutMs: 3000,
+      },
+      { autoDock: false },
+    )
+    await waitForCondition(() => store.hasUiWaiter("tuner"))
+
+    // Non-blocking refresh while waiting must NOT cancel ui-req-1.
+    const patchRes = await sendIpc(
+      session,
+      {
+        id: "ui-patch-1",
+        op: "present",
+        payload: {
+          id: "tuner",
+          kind: "ui",
+          title: "Tuner",
+          state: { workers: 2, note: "updated" },
+          root: {
+            type: "col",
+            children: [
+              { type: "text", content: "Workers: {{workers}}" },
+              { type: "button", action: "apply", label: "Apply", submit: true },
+            ],
+          },
+        },
+      },
+      { autoDock: false },
+    )
+    assert.equal(patchRes.ok, true)
+    assert.equal(store.hasUiWaiter("tuner"), true)
+
+    store.submitUi("tuner", "apply")
+    const uiRes = await uiWait
+    const uiData = uiRes.data as { submission: { status: string; action?: string; requestId?: string; delivered?: boolean } }
+    assert.equal(uiData.submission.status, "submitted")
+    assert.equal(uiData.submission.action, "apply")
+    assert.equal(uiData.submission.requestId, "ui-req-1")
+    assert.equal(uiData.submission.delivered, true)
+  } finally {
+    server.close()
+  }
+})
+
+test("Blocking ui_wait honors deadlines beyond 5s, handles short timeouts, cleans up disconnected callers, and distinguishes saved locally from delivered", async () => {
+  const session = `bypane-test-timeouts-${process.pid}`
+  const store = new WorkspaceStore(session)
+  const sentToChat: string[] = []
+  const ui = createBypaneUi(store, "/tmp/test.sock", {
+    onSendFeedback: (_s, summary) => {
+      sentToChat.push(summary)
+      return { ok: true, via: "test" }
+    },
+  })
+  const app = createTestApp({ columns: 90, rows: 24, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+  const driver = createAgent(app, { allow: ui.allowAgentStep })
+  const server = startIpcServer(
+    session,
+    createIpcHandler(
+      store,
+      () => driver,
+      () => {
+        app.frame.redraw()
+        app.settle()
+      },
+    ),
+  )
+
+  try {
+    // 1. Short explicit timeout on ui_wait -> caller gets timeout, TUI flags CALLER TIMED OUT,
+    // and subsequent human submit saves locally (delivered: false) without falsely pushing to chat.
+    const shortWait = await handleMcpToolCall(
+      session,
+      "bypane_ui",
+      {
+        id: "form-short",
+        title: "Form",
+        wait: true,
+        timeoutMs: 120,
+        state: { count: 1 },
+        root: {
+          type: "col",
+          children: [{ type: "button", action: "save", label: "Save", submit: true }],
+        },
+      },
+      false,
+    )
+    assert.equal(shortWait.isError, false)
+    const shortParsed = JSON.parse(shortWait.text) as { submission: { status: string } }
+    assert.equal(shortParsed.submission.status, "timeout")
+    assert.equal(store.hasUiWaiter("form-short"), false)
+    app.frame.redraw()
+    app.settle()
+    assert.ok(app.screen().join("\n").includes("CALLER TIMED OUT"))
+
+    // Human submits after caller timed out -> saved locally, NOT delivered, NOT auto-sent to chat.
+    app.press("enter")
+    const formSurf = store.get("form-short")
+    assert.ok(formSurf && formSurf.kind === "ui")
+    assert.equal(formSurf.submission.status, "submitted")
+    assert.equal(formSurf.submission.delivered, false)
+    assert.equal(sentToChat.length, 0)
+    assert.ok(app.screen().join("\n").includes("SAVED LOCALLY"))
+
+    // 2. Disconnected raw socket mid-ask_wait -> server aborts waiter and marks CALLER DISCONNECTED.
+    const sock = createConnection(server.path)
+    await new Promise<void>((resolveConnect) => sock.once("connect", resolveConnect))
+    sock.write(
+      `${JSON.stringify({
+        id: "raw-ask-1",
+        op: "ask_wait",
+        payload: {
+          id: "gone-ask",
+          kind: "ask",
+          title: "Confirm",
+          mode: "select",
+          prompt: "Still listening?",
+          options: ["yes", "no"],
+        },
+        timeoutMs: 10_000,
+      })}\n`,
+    )
+    await waitForCondition(() => store.hasAskWaiter("gone-ask"))
+    sock.destroy()
+    await waitForCondition(() => !store.hasAskWaiter("gone-ask"))
+    const goneSurf = store.get("gone-ask")
+    assert.ok(goneSurf && goneSurf.kind === "ask")
+    assert.equal(goneSurf.callerLost, true)
+    assert.equal(goneSurf.callerLostReason, "disconnected")
+    app.frame.redraw()
+    app.settle()
+    assert.ok(app.screen().join("\n").includes("CALLER DISCONNECTED"))
+
+    app.press("enter")
+    assert.equal(goneSurf.answer.status, "submitted")
+    assert.equal(goneSurf.answer.delivered, false)
+    assert.ok(app.screen().join("\n").includes("SAVED LOCALLY"))
+
+    // 3. Escape cancels an active blocking ask cleanly.
+    const escAsk = handleMcpToolCall(
+      session,
+      "bypane_ask",
+      {
+        id: "esc-ask",
+        title: "Esc Test",
+        mode: "confirm",
+        prompt: "Cancel me?",
+        wait: true,
+        timeoutMs: 5000,
+      },
+      false,
+    )
+    await waitForCondition(() => store.hasAskWaiter("esc-ask"))
+    app.press("escape")
+    const escOut = await escAsk
+    assert.equal(escOut.isError, false)
+    const escParsed = JSON.parse(escOut.text) as { answer: { status: string; reason?: string } }
+    assert.equal(escParsed.answer.status, "cancelled")
+    assert.equal(escParsed.answer.reason, "user")
+
+    // 4. Blocking ui_wait with timeoutMs: 12000 survives past the old 5000ms socket limit (~5.2s answer).
+    const longUi = handleMcpToolCall(
+      session,
+      "bypane_ui",
+      {
+        id: "long-form",
+        title: "Long Form",
+        wait: true,
+        timeoutMs: 12_000,
+        state: { jobs: 4 },
+        root: {
+          type: "col",
+          children: [{ type: "button", action: "confirm", label: "Confirm", submit: true }],
+        },
+      },
+      false,
+    )
+    await waitForCondition(() => store.hasUiWaiter("long-form"))
+    await new Promise((r) => setTimeout(r, 5200))
+    assert.equal(store.hasUiWaiter("long-form"), true, "waiter must remain alive beyond 5s")
+    store.submitUi("long-form", "confirm")
+    const longOut = await longUi
+    assert.equal(longOut.isError, false, `Expected success after 5.2s, got: ${longOut.text}`)
+    const longParsed = JSON.parse(longOut.text) as {
+      submission: { status: string; action?: string; delivered?: boolean }
+    }
+    assert.equal(longParsed.submission.status, "submitted")
+    assert.equal(longParsed.submission.action, "confirm")
+    assert.equal(longParsed.submission.delivered, true)
+  } finally {
+    server.close()
+  }
+})
+
+test("Activity opens same-named files into distinct tabs with disambiguated titles and isolated notes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bypane-files-"))
+  try {
+    mkdirSync(join(dir, "core"), { recursive: true })
+    mkdirSync(join(dir, "tools"), { recursive: true })
+    const coreFile = join(dir, "core", "index.ts")
+    const toolsFile = join(dir, "tools", "index.ts")
+    writeFileSync(coreFile, "export const core = 1\n")
+    writeFileSync(toolsFile, "export const tools = 2\n")
+
+    const store = new WorkspaceStore("test-file-notes")
+    const act = store.ingestActivity([], { surfaceId: "activity", title: "Activity" })
+
+    assert.equal(
+      openActivityEntry(store, act, {
+        id: "f1",
+        entryType: "file",
+        selectable: true,
+        lane: 0,
+        activeLanes: [],
+        file: {
+          path: coreFile,
+          displayPath: "core/index.ts",
+          action: "edited",
+          edits: 1,
+          reads: 0,
+          added: 1,
+          removed: 0,
+          lastTs: Date.now(),
+        },
+      }),
+      true,
+    )
+    const coreTab = store.activeSurface()
+    assert.ok(coreTab && coreTab.kind === "file")
+    assert.equal(coreTab.title, "index.ts")
+    store.addNote(coreTab.id, "Check core")
+
+    assert.equal(
+      openActivityEntry(store, act, {
+        id: "f2",
+        entryType: "file",
+        selectable: true,
+        lane: 0,
+        activeLanes: [],
+        file: {
+          path: toolsFile,
+          displayPath: "tools/index.ts",
+          action: "edited",
+          edits: 1,
+          reads: 0,
+          added: 1,
+          removed: 0,
+          lastTs: Date.now(),
+        },
+      }),
+      true,
+    )
+    const toolsTab = store.activeSurface()
+    assert.ok(toolsTab && toolsTab.kind === "file")
+    assert.notEqual(toolsTab.id, coreTab.id)
+    assert.equal(coreTab.title, "core/index.ts")
+    assert.equal(toolsTab.title, "tools/index.ts")
+    assert.equal(toolsTab.notes.length, 0, "second file must not inherit first file's note")
+    assert.equal(coreTab.notes.length, 1)
+    assert.equal(coreTab.notes[0]!.text, "Check core")
+
+    // Reopening core/index.ts finds the existing tab and retains its note.
+    assert.equal(
+      openActivityEntry(store, act, {
+        id: "f1-again",
+        entryType: "file",
+        selectable: true,
+        lane: 0,
+        activeLanes: [],
+        file: {
+          path: coreFile,
+          displayPath: "core/index.ts",
+          action: "edited",
+          edits: 1,
+          reads: 0,
+          added: 1,
+          removed: 0,
+          lastTs: Date.now(),
+        },
+      }),
+      true,
+    )
+    assert.equal(store.activeId, coreTab.id)
+    assert.equal(store.get(coreTab.id)?.notes.length, 1)
+
+    // Reusing an explicit tab ID for a different file clears notes instead of leaking them.
+    const explicit = store.present({ id: "review", kind: "file", path: coreFile })
+    store.addNote(explicit.id, "Review core only")
+    const refreshedSame = store.present({ id: "review", kind: "file", path: coreFile })
+    assert.equal(refreshedSame.notes.length, 1)
+    const replacedDiff = store.present({ id: "review", kind: "file", path: toolsFile })
+    assert.equal(replacedDiff.notes.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("Markdown refresh preserves unambiguous human checklist edits, ignores duplicate labels, and supports resetChecklist", () => {
+  const store = new WorkspaceStore("test-checklist-refresh")
+  store.present({
+    id: "plan",
+    kind: "markdown",
+    title: "Plan",
+    content: "# Plan\n- [ ] Write migration\n- [ ] Update docs\n",
+  })
+
+  // Human checks task 0 ("Write migration").
+  assert.equal(store.updateChecklist("plan", ["0"]), true)
+  let md = store.get("plan")
+  assert.ok(md && md.kind === "markdown")
+  assert.equal(md.checklist.filter((c) => c.checked).length, 1)
+
+  // Agent reposts the same ID with tasks reordered, a third task added, and an agent-checked task.
+  store.present({
+    id: "plan",
+    kind: "markdown",
+    title: "Plan",
+    content: "# Plan\n- [ ] Update docs\n- [ ] Write migration\n- [x] Run smoke tests\n",
+  })
+  md = store.get("plan")
+  assert.ok(md && md.kind === "markdown")
+  assert.equal(md.checklist.find((c) => c.text === "Write migration")?.checked, true)
+  assert.equal(md.checklist.find((c) => c.text === "Update docs")?.checked, false)
+  assert.equal(md.checklist.find((c) => c.text === "Run smoke tests")?.checked, true)
+  assert.ok(md.content.includes("- [x] Write migration"))
+
+  // Duplicate labels in incoming refresh must never be guessed.
+  store.present({
+    id: "plan",
+    kind: "markdown",
+    title: "Plan",
+    content: "# Plan\n- [ ] Write migration\n- [ ] Write migration\n",
+  })
+  md = store.get("plan")
+  assert.ok(md && md.kind === "markdown")
+  assert.equal(md.checklist.filter((c) => c.checked).length, 0)
+
+  // Explicit resetChecklist wipes preserved human overrides.
+  store.present({
+    id: "plan",
+    kind: "markdown",
+    title: "Plan",
+    content: "# Plan\n- [ ] Write migration\n- [ ] Update docs\n",
+    resetChecklist: true,
+  })
+  md = store.get("plan")
+  assert.ok(md && md.kind === "markdown")
+  assert.equal(md.checklist.filter((c) => c.checked).length, 0)
+})
+
+test("CLI log streaming flushes first line before EOF, flushes final partial line, and caps retained log history", async () => {
+  const session = `bypane-test-streamlog-${process.pid}`
+  const store = new WorkspaceStore(session)
+  const server = startIpcServer(
+    session,
+    createIpcHandler(store, () => null, () => {}),
+  )
+
+  try {
+    const stream = new PassThrough()
+    const streamPromise = streamReadableToLog(stream, {
+      session,
+      reqId: "log-stream-1",
+      id: "live-log",
+      title: "Build",
+      append: false,
+      autoDock: false,
+      batchMs: 25,
+    })
+
+    // First complete line appears BEFORE stdin closes.
+    stream.write("step 1 started\n")
+    await waitForCondition(() => {
+      const s = store.get("live-log")
+      return Boolean(s && s.kind === "log" && s.lines.includes("step 1 started"))
+    })
+
+    // Subsequent line + partial trailing line (no newline) flushed cleanly on end.
+    stream.write("step 2 running\nstep 3 final")
+    stream.end()
+    const summary = await streamPromise
+    assert.equal(summary.id, "live-log")
+    assert.equal(summary.streamedLines, 3)
+
+    const surf = store.get("live-log")
+    assert.ok(surf && surf.kind === "log")
+    assert.deepEqual(surf.lines, ["step 1 started", "step 2 running", "step 3 final"])
+
+    // History cap bounds memory on large streams.
+    const bulk = Array.from({ length: MAX_LOG_LINES + 250 }, (_, i) => `line-${i}`)
+    store.appendLog("live-log", bulk)
+    assert.equal(surf.lines.length, MAX_LOG_LINES)
+    assert.equal(surf.lines[surf.lines.length - 1], `line-${MAX_LOG_LINES + 249}`)
+  } finally {
+    server.close()
+  }
+})
+
+test("MCP present returns compact receipt (<1 KB for README) while bypane_state preserves full content, and diagnostics detect stale origin & session overrides", async () => {
+  const session = `bypane-test-compact-${process.pid}`
+  const store = new WorkspaceStore(session)
+  const server = startIpcServer(
+    session,
+    createIpcHandler(store, () => null, () => {}),
+  )
+
+  try {
+    const readme = readFileSync(join(process.cwd(), "README.md"), "utf8")
+    assert.ok(Buffer.byteLength(readme, "utf8") > 10_000)
+
+    const pres = await handleMcpToolCall(
+      session,
+      "bypane_present",
+      { id: "readme", kind: "markdown", title: "README", content: readme },
+      false,
+    )
+    assert.equal(pres.isError, false)
+    assert.ok(
+      Buffer.byteLength(pres.text, "utf8") < 1024,
+      `Expected compact receipt < 1024 bytes, got ${Buffer.byteLength(pres.text, "utf8")}`,
+    )
+    const receipt = JSON.parse(pres.text) as { id: string; bytes: number; content?: string }
+    assert.equal(receipt.id, "readme")
+    assert.equal(receipt.bytes, Buffer.byteLength(readme, "utf8"))
+    assert.equal(receipt.content, undefined)
+
+    // Full content remains available via bypane_state.
+    const full = await handleMcpToolCall(session, "bypane_state", { surfaceId: "readme" }, false)
+    assert.equal(full.isError, false)
+    const fullData = JSON.parse(full.text) as { content: string }
+    assert.equal(fullData.content, readme)
+
+    // MCP bypane_list includes diagnostics both when running and when not running.
+    const listLive = await handleMcpToolCall(session, "bypane_list", {}, false)
+    assert.equal(listLive.isError, false)
+    const liveData = JSON.parse(listLive.text) as {
+      running: boolean
+      surfaces: unknown[]
+      diagnostics: { session: string; host: string; connected: boolean }
+    }
+    assert.equal(liveData.running, true)
+    assert.equal(liveData.surfaces.length, 1)
+    assert.equal(liveData.diagnostics.connected, true)
+
+    const listOffline = await handleMcpToolCall(`bypane-offline-${process.pid}`, "bypane_list", {}, false)
+    assert.equal(listOffline.isError, false)
+    const offData = JSON.parse(listOffline.text) as {
+      running: boolean
+      surfaces: unknown[]
+      diagnostics: { connected: boolean; socketExists: boolean }
+    }
+    assert.equal(offData.running, false)
+    assert.deepEqual(offData.surfaces, [])
+    assert.equal(offData.diagnostics.connected, false)
+  } finally {
+    server.close()
+  }
+
+  // Diagnostics flag stale inherited HERDR_PANE_ID and session override mismatches.
+  const prevEnv = {
+    BYPANE_SESSION: process.env.BYPANE_SESSION,
+    PHUX_TERMINAL_ID: process.env.PHUX_TERMINAL_ID,
+    PHUX_SOCKET: process.env.PHUX_SOCKET,
+    HERDR_ENV: process.env.HERDR_ENV,
+    HERDR_TAB_ID: process.env.HERDR_TAB_ID,
+    HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+  }
+  try {
+    delete process.env.PHUX_TERMINAL_ID
+    delete process.env.PHUX_SOCKET
+    process.env.HERDR_ENV = "1"
+    process.env.HERDR_TAB_ID = "w99:t99"
+    process.env.HERDR_PANE_ID = "w99:p99999"
+    process.env.BYPANE_SESSION = "manual-session"
+
+    const diag = inspectSessionDiagnostics()
+    assert.equal(diag.host, "herdr")
+    assert.equal(diag.session, "manual-session")
+    assert.equal(diag.sessionSource, "env:BYPANE_SESSION")
+    assert.equal(diag.nativeSession, "herdr-w99_t99")
+    assert.equal(diag.overrideActive, true)
+    assert.equal(diag.origin.live, false)
+    assert.ok(diag.warnings.some((w) => w.includes("w99:p99999")))
+    assert.ok(diag.warnings.some((w) => w.includes("manual-session")))
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
   }
 })

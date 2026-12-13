@@ -524,27 +524,39 @@ export function autoDockPane(
   }
 
   if (process.env.TMUX) {
+    const dirFlag = cfg.splitDirection === "below" || cfg.splitDirection === "above" ? "-v" : "-h"
+    const beforeFlag = cfg.splitDirection === "left" || cfg.splitDirection === "above" ? ["-b"] : []
+    const targetFlag = process.env.TMUX_PANE ? ["-t", process.env.TMUX_PANE] : []
+    const ratio = Math.max(10, Math.min(85, Math.round(cfg.splitRatio)))
+    const buildTmuxArgs = (sizeArgs: string[]) => [
+      "split-window",
+      dirFlag,
+      ...beforeFlag,
+      ...targetFlag,
+      "-d",
+      ...sizeArgs,
+      launch.cmd,
+      ...launch.args,
+    ]
     try {
-      const dirFlag = cfg.splitDirection === "below" || cfg.splitDirection === "above" ? "-v" : "-h"
-      const beforeFlag = cfg.splitDirection === "left" || cfg.splitDirection === "above" ? ["-b"] : []
-      const cmdArgs = [
-        "split-window",
-        dirFlag,
-        ...beforeFlag,
-        "-d",
-        "-p",
-        String(cfg.splitRatio),
-        launch.cmd,
-        ...launch.args,
-      ]
-      execFileSync("tmux", cmdArgs, {
+      execFileSync("tmux", buildTmuxArgs(["-l", `${ratio}%`]), {
         encoding: "utf8",
         timeout: 4000,
         stdio: ["ignore", "pipe", "pipe"],
       })
       return { ok: true, via: "tmux" }
     } catch (err) {
-      return { ok: false, error: `tmux split-window failed: ${(err as Error).message}` }
+      // Fallback for pre-3.1 tmux releases that do not accept `-l <pct>%`.
+      try {
+        execFileSync("tmux", buildTmuxArgs(["-p", String(ratio)]), {
+          encoding: "utf8",
+          timeout: 4000,
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        return { ok: true, via: "tmux" }
+      } catch {
+        return { ok: false, error: `tmux split-window failed: ${(err as Error).message}` }
+      }
     }
   }
 
@@ -772,4 +784,203 @@ export function focusOriginPane(
     }
   }
   return { ok: false, via: "none", error: "No originating pane recorded" }
+}
+
+export interface SessionDiagnostics {
+  host: "phux" | "herdr" | "rex" | "tmux" | "ghostty" | "standalone"
+  session: string
+  sessionSource: "flag" | "env:BYPANE_SESSION" | "phux" | "herdr" | "rex" | "tmux" | "ghostty" | "cwd"
+  nativeSession: string
+  nativeHost: "phux" | "herdr" | "rex" | "tmux" | "ghostty" | "standalone"
+  overrideActive: boolean
+  autoDock: {
+    enabled: boolean
+    supported: boolean
+    direction: string
+    ratio: number
+  }
+  origin: {
+    mux: "phux" | "herdr" | "rex" | "tmux" | "ghostty" | "standalone"
+    paneId?: string
+    live: boolean | null
+    warning?: string
+  }
+  warnings: string[]
+}
+
+function probeOriginLive(origin: SurfaceOrigin): { live: boolean | null; warning?: string } {
+  const mux = origin.mux ?? "standalone"
+  if (mux === "standalone") {
+    return {
+      live: null,
+      warning: "No supported multiplexer detected (phux/Herdr/Rex/tmux/Ghostty); start `bypane` in another pane.",
+    }
+  }
+  if (mux === "herdr") {
+    if (!origin.paneId) {
+      return { live: false, warning: "HERDR_ENV is set without a live HERDR_PANE_ID." }
+    }
+    try {
+      execFileSync("herdr", ["pane", "get", origin.paneId], {
+        encoding: "utf8",
+        timeout: 1200,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      return { live: true }
+    } catch {
+      return {
+        live: false,
+        warning: `Inherited HERDR_PANE_ID "${origin.paneId}" is not in the live Herdr pane list — pane may have closed or env may be stale.`,
+      }
+    }
+  }
+  if (mux === "tmux") {
+    if (!process.env.TMUX) {
+      return { live: false, warning: "TMUX environment variable is not set." }
+    }
+    try {
+      const args = ["display-message", "-p", ...(origin.paneId ? ["-t", origin.paneId] : []), "#{pane_id}"]
+      const out = execFileSync("tmux", args, {
+        encoding: "utf8",
+        timeout: 1200,
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim()
+      if (out) return { live: true }
+    } catch {
+      // Fall through to warning.
+    }
+    return {
+      live: false,
+      warning: `tmux pane ${origin.paneId || "(current)"} is unreachable on the active tmux server.`,
+    }
+  }
+  if (mux === "rex") {
+    try {
+      const out = execFileSync("rex", ["whoami", "--json"], {
+        encoding: "utf8",
+        timeout: 1200,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      const parsed = JSON.parse(out) as { block_id?: string; window_id?: string }
+      if (parsed.block_id || parsed.window_id) return { live: true }
+    } catch {
+      // Fall through to warning.
+    }
+    return {
+      live: false,
+      warning: `Rex block ${origin.paneId || "(unknown)"} is unreachable via \`rex whoami\`.`,
+    }
+  }
+  if (mux === "phux") {
+    if (origin.phux?.socket && origin.phux.paneKey) {
+      return { live: true }
+    }
+    return {
+      live: false,
+      warning: "PHUX_TERMINAL_ID is set, but the phux server socket or pane identity could not be resolved.",
+    }
+  }
+  if (mux === "ghostty") {
+    return origin.paneId
+      ? { live: true }
+      : { live: false, warning: "Ghostty terminal detected, but AppleScript surface probing returned no terminal ID." }
+  }
+  return { live: null }
+}
+
+/**
+ * Inspects which multiplexer, session key, auto-dock target, and origin pane will be used
+ * by the current process (CLI or MCP) so mismatches and stale inherited mux variables are explicit.
+ */
+export function inspectSessionDiagnostics(explicit?: string, fallbackCwd?: string): SessionDiagnostics {
+  const cfg = loadConfig()
+  const cwd = fallbackCwd || process.cwd()
+
+  let nativeHost: SessionDiagnostics["nativeHost"] = "standalone"
+  let nativeSession = ""
+  let nativeSource: SessionDiagnostics["sessionSource"] = "cwd"
+
+  if (isPhuxPane()) {
+    nativeHost = "phux"
+    nativeSession = phuxSessionKey()
+    nativeSource = "phux"
+  } else {
+    const herdr = detectHerdrIdentity()
+    if (herdr?.tabId || herdr?.paneId) {
+      nativeHost = "herdr"
+      nativeSession = `herdr-${sanitizeKey(herdr.tabId || herdr.paneId!)}`
+      nativeSource = "herdr"
+    } else {
+      const rex = detectRexIdentity()
+      if (rex?.windowId || rex?.blockId) {
+        nativeHost = "rex"
+        nativeSession = `rex-${sanitizeKey(rex.windowId || rex.blockId!)}`
+        nativeSource = "rex"
+      } else {
+        const tmux = detectTmuxWindow()
+        if (tmux?.windowId) {
+          nativeHost = "tmux"
+          nativeSession = `tmux-${sanitizeKey(tmux.windowId)}`
+          nativeSource = "tmux"
+        } else {
+          const ghostty = detectGhosttyIdentity()
+          if (ghostty?.tabId) {
+            nativeHost = "ghostty"
+            nativeSession = `ghostty-${sanitizeKey(ghostty.tabId)}`
+            nativeSource = "ghostty"
+          } else {
+            const cwdHash = createHash("sha256").update(cwd).digest("hex").slice(0, 12)
+            nativeHost = "standalone"
+            nativeSession = `cwd-${cwdHash}`
+            nativeSource = "cwd"
+          }
+        }
+      }
+    }
+  }
+
+  let session = nativeSession
+  let sessionSource: SessionDiagnostics["sessionSource"] = nativeSource
+  let overrideActive = false
+  if (explicit) {
+    session = sanitizeKey(explicit)
+    sessionSource = "flag"
+    overrideActive = session !== nativeSession
+  } else if (process.env.BYPANE_SESSION) {
+    session = sanitizeKey(process.env.BYPANE_SESSION)
+    sessionSource = "env:BYPANE_SESSION"
+    overrideActive = session !== nativeSession
+  }
+
+  const origin = detectCallerOrigin()
+  const probed = probeOriginLive(origin)
+  const warnings: string[] = []
+  if (probed.warning) warnings.push(probed.warning)
+  if (overrideActive) {
+    warnings.push(
+      `Session override active (${sessionSource}="${session}" differs from detected ${nativeHost} session "${nativeSession}"). Pass --session ${session} or set BYPANE_SESSION=${session} if CLI and MCP should share one workspace.`,
+    )
+  }
+
+  return {
+    host: nativeHost,
+    session,
+    sessionSource,
+    nativeSession,
+    nativeHost,
+    overrideActive,
+    autoDock: {
+      enabled: cfg.autoDock,
+      supported: canAutoDock(),
+      direction: cfg.splitDirection,
+      ratio: cfg.splitRatio,
+    },
+    origin: {
+      mux: origin.mux ?? "standalone",
+      paneId: origin.paneId,
+      live: probed.live,
+      ...(probed.warning ? { warning: probed.warning } : {}),
+    },
+    warnings,
+  }
 }
