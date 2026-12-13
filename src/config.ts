@@ -7,6 +7,7 @@ export type SplitDirection = "right" | "left" | "below" | "above"
 export interface BypaneConfig {
   autoDock: boolean
   activityAutoDock: boolean
+  checkUpdates: boolean
   splitDirection: SplitDirection
   splitRatio: number
 }
@@ -14,6 +15,7 @@ export interface BypaneConfig {
 export const DEFAULT_CONFIG: BypaneConfig = {
   autoDock: true,
   activityAutoDock: true,
+  checkUpdates: true,
   splitDirection: "right",
   splitRatio: 44,
 }
@@ -44,6 +46,10 @@ export function loadConfig(overrideHome?: string): BypaneConfig {
         typeof parsed.activityAutoDock === "boolean"
           ? parsed.activityAutoDock
           : DEFAULT_CONFIG.activityAutoDock,
+      checkUpdates:
+        typeof parsed.checkUpdates === "boolean"
+          ? parsed.checkUpdates
+          : DEFAULT_CONFIG.checkUpdates,
       splitDirection: validDir,
       splitRatio: ratio,
     }

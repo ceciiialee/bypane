@@ -373,8 +373,11 @@ export class UiSessionManager {
             typeof params.action === "string" && params.action.trim() ? params.action.trim() : "submit"
           const result = params.result
           latest.state = cloneState(ctx.state)
+          const hadWaiter = this.store.hasUiWaiter(latest.id)
           this.store.submitUi(latest.id, action, result)
-          this.hooks.onUiSubmit?.(latest)
+          if (!hadWaiter && !latest.callerLost) {
+            this.hooks.onUiSubmit?.(latest)
+          }
         },
         send: (params, ctx) => {
           const latest = this.store.get(surface.id)
@@ -421,8 +424,11 @@ export class UiSessionManager {
 
       if (session.status.phase === "closed" && !entry.closedHandled) {
         entry.closedHandled = true
+        const hadWaiter = this.store.hasUiWaiter(latest.id)
         this.store.submitUi(latest.id, "exit", session.status.result)
-        this.hooks.onUiSubmit?.(latest)
+        if (!hadWaiter && !latest.callerLost) {
+          this.hooks.onUiSubmit?.(latest)
+        }
       }
 
       if (!this.syncing) {
@@ -628,25 +634,44 @@ export function drawUiSurface(
   const [statusArea, mainArea, notesArea] = split(rect, "rows", [statusRows, -1, notesRows])
 
   if (statusArea && statusArea.rows > 0) {
-    if (surface.submission.status === "pending") {
+    const sub = surface.submission
+    if (sub.status === "pending") {
+      if (surface.callerLost) {
+        const label = surface.callerLostReason === "timeout" ? "○ CALLER TIMED OUT" : "○ CALLER DISCONNECTED"
+        const x1 = text(frame, statusArea.x + 1, statusArea.y, label, { fg: "#f5a623", bold: true }, statusArea)
+        text(
+          frame,
+          x1 + 2,
+          statusArea.y,
+          truncate("Submit saves locally ('s' send, 'y' copy)", Math.max(0, statusArea.columns - (x1 - statusArea.x) - 3)),
+          frame.theme.muted,
+          statusArea,
+        )
+      } else {
+        text(
+          frame,
+          statusArea.x + 1,
+          statusArea.y,
+          truncate("● Awaiting human submit — adjust controls & press a submit button (Esc cancels)", statusArea.columns - 2),
+          frame.theme.primary,
+          statusArea,
+        )
+      }
+    } else if (sub.status === "submitted") {
+      const savedLocally = sub.delivered === false && Boolean(surface.callerLost)
+      const badge = savedLocally ? `✓ SAVED LOCALLY (${sub.action})` : `✓ Submitted (${sub.action})`
       text(
         frame,
         statusArea.x + 1,
         statusArea.y,
-        truncate("● Awaiting human submit — adjust controls & press a submit button (Esc cancels)", statusArea.columns - 2),
-        frame.theme.primary,
+        truncate(
+          savedLocally ? `${badge} · Caller gone ('s' send, 'y' copy)` : badge,
+          statusArea.columns - 2,
+        ),
+        savedLocally ? { fg: "#f5a623", bold: true } : frame.theme.success,
         statusArea,
       )
-    } else if (surface.submission.status === "submitted") {
-      text(
-        frame,
-        statusArea.x + 1,
-        statusArea.y,
-        truncate(`✓ Submitted (${surface.submission.action})`, statusArea.columns - 2),
-        frame.theme.success,
-        statusArea,
-      )
-    } else if (surface.submission.status === "cancelled") {
+    } else if (sub.status === "cancelled") {
       text(
         frame,
         statusArea.x + 1,

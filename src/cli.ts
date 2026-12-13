@@ -18,11 +18,12 @@ import {
 } from "./activity.ts"
 import { loadDemoSurfaces } from "./demo.ts"
 import { type HookTargetId, ingestHookPayload } from "./hooks.ts"
-import { sendIpc, socketPathFor, startIpcServer } from "./ipc.ts"
+import { type IpcRequestContext, sendIpc, socketPathFor, startIpcServer } from "./ipc.ts"
 import { serveMcpStdio } from "./mcp.ts"
-import { detectCallerOrigin, resolveSessionKey } from "./multiplexer.ts"
+import { detectCallerOrigin, inspectSessionDiagnostics, resolveSessionKey } from "./multiplexer.ts"
 import { runHooksSubcommand, runMcpSubcommand, runSetupWizard, runSkillSubcommand } from "./setup.ts"
 import { WorkspaceStore } from "./state.ts"
+import { checkForUpdate, getCachedUpdateInfo, readCurrentVersion, runUpdateCommand } from "./update.ts"
 import type {
   AskMode,
   ChartSeriesDef,
@@ -32,6 +33,7 @@ import type {
   PresentAskInput,
   PresentInput,
   PresentUiInput,
+  SurfaceOrigin,
   TableColumnDef,
 } from "./types.ts"
 import { bypaneTheme, createBypaneUi } from "./ui.ts"
@@ -46,18 +48,21 @@ Usage:
   bypane hooks <setup|status|remove|auto-open>   Manage zero-token Activity Log hooks & auto-open toggle
   bypane activity [title] [--kind <k>] [--open]  Open Activity rail, or push an agent milestone/phase/note
   bypane show <file[:start[-end]]> [flags]       Show Markdown, code, image, or binary QuickLook
-  bypane md [text] [--title <t>] [--id <id>]     Show Markdown (arg or stdin)
+  bypane md [text] [--title <t>] [--id <id>]     Show Markdown (arg or stdin; --reset-checklist)
   bypane table [file] [--title <t>] [--id <id>]  Show JSON/CSV/TSV table (file or stdin)
   bypane chart --series name:1,2,3 [flags]       Show braille chart (flags or JSON stdin)
-  bypane log [--title <t>] [--id <id>] [--append] Stream lines from stdin into a log surface
-  bypane ask --prompt <q> [flags]                Ask human a gated decision (blocks until submit)
-  bypane ui [spec.json] [--wait] [flags]         Render a @json-render/tui spec, patches, or statePatch
-  bypane app [file.ts] [--code <ts>] [flags]     Run a custom tui-sdk app in an isolated companion worker
+  bypane log [--title <t>] [--id <id>] [--append] Stream lines live from stdin into a log surface
+  bypane ask --prompt <q> [flags]                Ask human a gated decision (--timeout <ms>)
+  bypane ui [spec.json] [--wait] [flags]         Render a @json-render/tui spec, patches, or statePatch (--timeout <ms>)
+  bypane app [file.ts] [--code <ts>] [flags]     Run a custom tui-sdk app (--timeout <ms>)
   bypane list | state [id] | close [id] | demo   Inspect or manage active workspace
+  bypane status | doctor [--json]                Show resolved host, session, socket, and origin status
+  bypane update [--check] [--global]             Check for updates or upgrade @bypane/cli (+ sync skills)
 
 Global flags:
   --session, -s <name>   Override workspace session key (default: phux session, Herdr/Rex/tmux window, Ghostty tab, or cwd hash)
   --no-dock              Do not auto-split a phux/Herdr/Rex/tmux/Ghostty pane when bypane isn't running
+  --version, -v          Show installed bypane version
   --help, -h             Show this help
 `
 
@@ -99,6 +104,7 @@ function parseArgv(argv: string[]): ParsedArgs {
         const isBoolFlag =
           key === "demo" ||
           key === "help" ||
+          key === "version" ||
           key === "yes" ||
           key === "force" ||
           key === "append" ||
@@ -111,6 +117,14 @@ function parseArgv(argv: string[]): ParsedArgs {
           key === "open" ||
           key === "dock" ||
           key === "reset" ||
+          key === "reset-checklist" ||
+          key === "check" ||
+          key === "global" ||
+          key === "enable" ||
+          key === "disable" ||
+          key === "on" ||
+          key === "off" ||
+          key === "json" ||
           key === "raw"
         if (!isBoolFlag && next !== undefined && !next.startsWith("-")) {
           setFlag(key, next)
@@ -125,6 +139,7 @@ function parseArgv(argv: string[]): ParsedArgs {
         s: "session",
         t: "title",
         h: "help",
+        v: "version",
         y: "yes",
         m: "mode",
         p: "prompt",
@@ -133,7 +148,7 @@ function parseArgv(argv: string[]): ParsedArgs {
       }
       const key = map[short] ?? short
       const next = argv[i + 1]
-      if (key !== "help" && key !== "yes" && next !== undefined && !next.startsWith("-")) {
+      if (key !== "help" && key !== "yes" && key !== "version" && next !== undefined && !next.startsWith("-")) {
         setFlag(key, next)
         i++
       } else {
@@ -164,6 +179,9 @@ function parseArgv(argv: string[]): ParsedArgs {
     "state",
     "close",
     "snapshot",
+    "status",
+    "doctor",
+    "update",
     "demo",
     "help",
   ])
@@ -193,6 +211,172 @@ async function readStdinAll(): Promise<string> {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
   }
   return Buffer.concat(chunks).toString("utf8")
+}
+
+export interface StreamLogOptions {
+  session: string
+  reqId: string
+  id?: string
+  title: string
+  append: boolean
+  origin?: SurfaceOrigin
+  focus?: boolean
+  autoDock: boolean
+  fallbackLines?: string[]
+  batchMs?: number
+}
+
+/**
+ * Streams lines from a readable stream into a `bypane` log surface:
+ * flushes the first complete line immediately, batches subsequent lines via `append_log`,
+ * and flushes any trailing partial line at EOF.
+ */
+export function streamReadableToLog(
+  input: NodeJS.ReadableStream,
+  opts: StreamLogOptions,
+): Promise<{ id: string; kind: "log"; title: string; lineCount: number; streamedLines: number }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const decoder = new TextDecoder()
+    const batchMs = opts.batchMs ?? 50
+    let remainder = ""
+    let pending: string[] = []
+    let flushTimer: ReturnType<typeof setTimeout> | null = null
+    let created = false
+    let started = false
+    let surfaceId = opts.id
+    let lineCount = 0
+    let streamedLines = 0
+    let chunkIdx = 0
+    let chain: Promise<void> = Promise.resolve()
+    let failed: Error | null = null
+
+    const recordError = (err: unknown) => {
+      if (!failed) failed = err instanceof Error ? err : new Error(String(err))
+    }
+
+    const flush = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer)
+        flushTimer = null
+      }
+      if (pending.length === 0 || failed) return
+      const batch = pending
+      pending = []
+      streamedLines += batch.length
+      chain = chain.then(async () => {
+        if (failed) return
+        if (!created) {
+          const res = await sendIpc(
+            opts.session,
+            {
+              id: opts.reqId,
+              op: "present",
+              payload: {
+                id: surfaceId,
+                kind: "log",
+                title: opts.title,
+                lines: batch,
+                append: opts.append,
+                origin: opts.origin,
+                focus: opts.focus,
+              },
+            },
+            { autoDock: opts.autoDock },
+          )
+          if (!res.ok) throw new Error(res.error || "bypane log failed")
+          const data = (res.data ?? {}) as { id?: string; lineCount?: number }
+          if (typeof data.id === "string" && data.id) surfaceId = data.id
+          if (typeof data.lineCount === "number") lineCount = data.lineCount
+          created = true
+        } else {
+          const res = await sendIpc(
+            opts.session,
+            {
+              id: `${opts.reqId}-${++chunkIdx}`,
+              op: "append_log",
+              surfaceId: surfaceId!,
+              lines: batch,
+            },
+            { autoDock: false },
+          )
+          if (!res.ok) throw new Error(res.error || "bypane append_log failed")
+          const data = (res.data ?? {}) as { lineCount?: number }
+          if (typeof data.lineCount === "number") lineCount = data.lineCount
+        }
+      }).catch(recordError)
+    }
+
+    input.on("data", (chunk: Buffer | Uint8Array | string) => {
+      if (failed) return
+      const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true })
+      const parts = (remainder + text).split(/\r?\n/)
+      remainder = parts.pop() ?? ""
+      if (parts.length > 0) {
+        for (const line of parts) pending.push(line)
+        if (!started || pending.length >= 200) {
+          started = true
+          flush()
+        } else if (!flushTimer) {
+          flushTimer = setTimeout(flush, batchMs)
+        }
+      }
+    })
+
+    input.on("error", (err) => {
+      if (flushTimer) clearTimeout(flushTimer)
+      rejectPromise(err)
+    })
+
+    input.on("end", () => {
+      remainder += decoder.decode()
+      if (remainder.length > 0) {
+        pending.push(remainder)
+        remainder = ""
+      }
+      flush()
+      void chain.then(async () => {
+        if (failed) {
+          rejectPromise(failed)
+          return
+        }
+        if (!created) {
+          const lines = opts.fallbackLines ?? []
+          const res = await sendIpc(
+            opts.session,
+            {
+              id: opts.reqId,
+              op: "present",
+              payload: {
+                id: surfaceId,
+                kind: "log",
+                title: opts.title,
+                lines,
+                append: opts.append,
+                origin: opts.origin,
+                focus: opts.focus,
+              },
+            },
+            { autoDock: opts.autoDock },
+          )
+          if (!res.ok) {
+            rejectPromise(new Error(res.error || "bypane log failed"))
+            return
+          }
+          const data = (res.data ?? {}) as { id?: string; lineCount?: number }
+          if (typeof data.id === "string" && data.id) surfaceId = data.id
+          if (typeof data.lineCount === "number") lineCount = data.lineCount
+          streamedLines = lines.length
+        }
+        resolvePromise({
+          id: surfaceId ?? "",
+          kind: "log",
+          title: opts.title,
+          lineCount,
+          streamedLines,
+        })
+      }, rejectPromise)
+    })
+  })
 }
 
 function parseFileTarget(spec: string): { path: string; start?: number; end?: number } {
@@ -284,14 +468,14 @@ export function createIpcHandler(
   getAgentDriver: () => ReturnType<typeof createAgent> | null,
   redraw: () => void,
 ) {
-  return async function handleIpc(req: IpcRequest): Promise<IpcResponse> {
+  return async function handleIpc(req: IpcRequest, ctx?: IpcRequestContext): Promise<IpcResponse> {
     switch (req.op) {
       case "ping":
         return { id: req.id, ok: true, data: { session: store.session, surfaces: store.surfaces.length } }
       case "present": {
         const surface = store.present(req.payload)
         redraw()
-        return { id: req.id, ok: true, data: store.serializeSurface(surface) }
+        return { id: req.id, ok: true, data: store.serializeReceipt(surface) }
       }
       case "activity_event": {
         const surface = store.ingestActivity(req.events, {
@@ -322,19 +506,28 @@ export function createIpcHandler(
       case "ask_wait": {
         const surface = store.present(req.payload)
         redraw()
-        const answer = await store.waitForAsk(surface.id, req.timeoutMs)
-        return { id: req.id, ok: true, data: { id: surface.id, answer } }
+        const answer = await store.waitForAsk(surface.id, req.timeoutMs, {
+          requestId: req.id,
+          signal: ctx?.signal,
+        })
+        redraw()
+        return { id: req.id, ok: true, data: { id: surface.id, requestId: req.id, answer } }
       }
       case "ui_wait": {
         const surface = store.present({ ...req.payload, wait: true })
         redraw()
-        const submission = await store.waitForUi(surface.id, req.timeoutMs)
+        const submission = await store.waitForUi(surface.id, req.timeoutMs, {
+          requestId: req.id,
+          signal: ctx?.signal,
+        })
+        redraw()
         const latest = store.get(surface.id)
         return {
           id: req.id,
           ok: true,
           data: {
             id: surface.id,
+            requestId: req.id,
             submission,
             state: latest && latest.kind === "ui" ? latest.state : {},
             notes: latest?.notes ?? [],
@@ -344,13 +537,18 @@ export function createIpcHandler(
       case "app_wait": {
         const surface = store.present({ ...req.payload, wait: true })
         redraw()
-        const submission = await store.waitForApp(surface.id, req.timeoutMs)
+        const submission = await store.waitForApp(surface.id, req.timeoutMs, {
+          requestId: req.id,
+          signal: ctx?.signal,
+        })
+        redraw()
         const latest = store.get(surface.id)
         return {
           id: req.id,
           ok: true,
           data: {
             id: surface.id,
+            requestId: req.id,
             submission,
             state: latest && latest.kind === "app" ? latest.state : {},
             notes: latest?.notes ?? [],
@@ -542,6 +740,19 @@ async function runTuiMode(
     ),
   )
 
+  const applyUpdateInfo = (info: { current: string; latest: string; updateAvailable: boolean; command: string } | null) => {
+    if (!info || !info.updateAvailable) return
+    const alreadyShown = store.updateNotice?.latest === info.latest
+    store.setUpdateNotice({ current: info.current, latest: info.latest, command: info.command })
+    if (!alreadyShown && !store.toast) {
+      store.setToast(`Update available: ${info.current} → ${info.latest} · run \`${info.command}\``, "info", 6500)
+    }
+  }
+  applyUpdateInfo(getCachedUpdateInfo())
+  void checkForUpdate()
+    .then((info) => applyUpdateInfo(info))
+    .catch(() => {})
+
   const code = await app.done()
   clearInterval(toastTimer)
   unsub()
@@ -552,8 +763,18 @@ async function runTuiMode(
 
 async function main(): Promise<void> {
   const parsed = parseArgv(process.argv.slice(2))
+  if (parsed.flags.version || parsed.flags.v) {
+    process.stdout.write(`${readCurrentVersion()}\n`)
+    return
+  }
   if (parsed.flags.help || parsed.command === "help") {
     process.stdout.write(HELP_TEXT)
+    return
+  }
+
+  if (parsed.command === "update") {
+    const code = await runUpdateCommand(parsed.flags)
+    if (code !== 0) process.exit(code)
     return
   }
 
@@ -857,6 +1078,7 @@ async function main(): Promise<void> {
           kind: "markdown",
           title: strFlag(parsed.flags, "title") || "Document",
           content,
+          resetChecklist: Boolean(parsed.flags["reset-checklist"]),
           origin,
           focus,
         },
@@ -953,31 +1175,48 @@ async function main(): Promise<void> {
   }
 
   if (parsed.command === "log") {
-    const raw = await readStdinAll()
-    const lines = raw ? raw.split(/\r?\n/) : parsed.positionals
-    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop()
-    const res = await sendIpc(
-      session,
-      {
-        id: reqId,
-        op: "present",
-        payload: {
-          id: strFlag(parsed.flags, "id"),
-          kind: "log",
-          title: strFlag(parsed.flags, "title") || "Log",
-          lines,
-          append: Boolean(parsed.flags.append),
-          origin,
-          focus,
+    const explicitId = strFlag(parsed.flags, "id")
+    const title = strFlag(parsed.flags, "title") || "Log"
+    const append = Boolean(parsed.flags.append)
+
+    if (process.stdin.isTTY) {
+      const res = await sendIpc(
+        session,
+        {
+          id: reqId,
+          op: "present",
+          payload: {
+            id: explicitId,
+            kind: "log",
+            title,
+            lines: parsed.positionals,
+            append,
+            origin,
+            focus,
+          },
         },
-      },
-      { autoDock },
-    )
-    if (!res.ok) {
-      process.stderr.write(`Error: ${res.error}\n`)
-      process.exit(1)
+        { autoDock },
+      )
+      if (!res.ok) {
+        process.stderr.write(`Error: ${res.error}\n`)
+        process.exit(1)
+      }
+      process.stdout.write(`${JSON.stringify(res.data)}\n`)
+      return
     }
-    process.stdout.write(`${JSON.stringify(res.data)}\n`)
+
+    const result = await streamReadableToLog(process.stdin, {
+      session,
+      reqId,
+      id: explicitId,
+      title,
+      append,
+      origin,
+      focus,
+      autoDock,
+      fallbackLines: parsed.positionals,
+    })
+    process.stdout.write(`${JSON.stringify(result)}\n`)
     return
   }
 
@@ -1003,9 +1242,14 @@ async function main(): Promise<void> {
       focus: true,
     }
     const wait = !parsed.flags["no-wait"]
+    const rawTimeout = strFlag(parsed.flags, "timeout")
+    const timeoutMs = rawTimeout ? Number(rawTimeout) : undefined
+    const validTimeout = timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : undefined
     const res = await sendIpc(
       session,
-      wait ? { id: reqId, op: "ask_wait", payload } : { id: reqId, op: "present", payload },
+      wait
+        ? { id: reqId, op: "ask_wait", payload, ...(validTimeout ? { timeoutMs: validTimeout } : {}) }
+        : { id: reqId, op: "present", payload },
       { autoDock },
     )
     if (!res.ok) {
@@ -1070,9 +1314,14 @@ async function main(): Promise<void> {
       origin,
       focus: wait ? true : focus,
     }
+    const rawTimeout = strFlag(parsed.flags, "timeout")
+    const timeoutMs = rawTimeout ? Number(rawTimeout) : typeof input.timeoutMs === "number" ? input.timeoutMs : undefined
+    const validTimeout = timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : undefined
     const res = await sendIpc(
       session,
-      wait ? { id: reqId, op: "ui_wait", payload } : { id: reqId, op: "present", payload },
+      wait
+        ? { id: reqId, op: "ui_wait", payload, ...(validTimeout ? { timeoutMs: validTimeout } : {}) }
+        : { id: reqId, op: "present", payload },
       { autoDock },
     )
     if (!res.ok) {
@@ -1127,9 +1376,14 @@ async function main(): Promise<void> {
       origin,
       focus: wait ? true : focus,
     }
+    const rawTimeout = strFlag(parsed.flags, "timeout")
+    const timeoutMs = rawTimeout ? Number(rawTimeout) : undefined
+    const validTimeout = timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : undefined
     const res = await sendIpc(
       session,
-      wait ? { id: reqId, op: "app_wait", payload } : { id: reqId, op: "present", payload },
+      wait
+        ? { id: reqId, op: "app_wait", payload, ...(validTimeout ? { timeoutMs: validTimeout } : {}) }
+        : { id: reqId, op: "present", payload },
       { autoDock },
     )
     if (!res.ok) {
@@ -1137,6 +1391,71 @@ async function main(): Promise<void> {
       process.exit(1)
     }
     process.stdout.write(`${JSON.stringify(res.data)}\n`)
+    return
+  }
+
+  if (parsed.command === "status" || parsed.command === "doctor") {
+    const diag = inspectSessionDiagnostics(strFlag(parsed.flags, "session"))
+    const sockPath = socketPathFor(diag.session)
+    const socketExists = existsSync(sockPath)
+    let connected = false
+    let surfaceCount = 0
+    let pingError: string | undefined
+    if (socketExists) {
+      try {
+        const res = await sendIpc(diag.session, { id: reqId, op: "ping" }, { autoDock: false, timeoutMs: 1200 })
+        if (res.ok) {
+          connected = true
+          const d = res.data as { surfaces?: number } | undefined
+          surfaceCount = typeof d?.surfaces === "number" ? d.surfaces : 0
+        } else {
+          pingError = res.error || "ping failed"
+        }
+      } catch (err) {
+        pingError = (err as Error).message
+      }
+    }
+    const cachedUpdate = getCachedUpdateInfo()
+    const report = {
+      version: readCurrentVersion(),
+      ...diag,
+      socketPath: sockPath,
+      socketExists,
+      connected,
+      ...(connected ? { surfaces: surfaceCount } : {}),
+      ...(pingError ? { pingError } : {}),
+      ...(cachedUpdate?.updateAvailable
+        ? { updateAvailable: { current: cachedUpdate.current, latest: cachedUpdate.latest, command: cachedUpdate.command } }
+        : {}),
+    }
+    if (parsed.flags.json) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+      return
+    }
+    process.stdout.write(`bypane status (v${report.version})\n`)
+    process.stdout.write(`  host:         ${report.host}\n`)
+    process.stdout.write(`  session:      ${report.session} (source: ${report.sessionSource})\n`)
+    if (report.overrideActive) {
+      process.stdout.write(`  native:       ${report.nativeSession} (${report.nativeHost})\n`)
+    }
+    process.stdout.write(`  socket:       ${report.socketPath}\n`)
+    process.stdout.write(
+      `  connection:   ${report.connected ? `connected (${surfaceCount} ${surfaceCount === 1 ? "surface" : "surfaces"})` : report.socketExists ? `stale socket (${pingError ?? "unreachable"})` : "not running"}\n`,
+    )
+    process.stdout.write(
+      `  auto-dock:    ${report.autoDock.enabled ? (report.autoDock.supported ? `ready (${report.autoDock.direction}, ${report.autoDock.ratio}%)` : "enabled, but no supported mux detected") : "disabled in config"}\n`,
+    )
+    process.stdout.write(
+      `  origin pane:  ${report.origin.mux}${report.origin.paneId ? ` (${report.origin.paneId})` : ""} — ${report.origin.live === true ? "live" : report.origin.live === false ? "unavailable" : "n/a"}\n`,
+    )
+    if (cachedUpdate?.updateAvailable) {
+      process.stdout.write(
+        `  update:       ${cachedUpdate.current} → ${cachedUpdate.latest} (run \`${cachedUpdate.command}\`)\n`,
+      )
+    }
+    for (const w of report.warnings) {
+      process.stdout.write(`  warning:      ${w}\n`)
+    }
     return
   }
 

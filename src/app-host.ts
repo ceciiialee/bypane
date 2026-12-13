@@ -248,8 +248,9 @@ export class AppHostManager {
       case "submit": {
         if (msg.summary !== undefined) surf.customSummary = msg.summary || undefined
         const hadWaiter = this.store.hasAppWaiter(surf.id)
+        const wasCallerLost = Boolean(surf.callerLost)
         this.store.submitApp(surf.id, msg.action, msg.state)
-        if (!hadWaiter) {
+        if (!hadWaiter && !wasCallerLost) {
           this.callbacks.onSubmit?.(surf, msg.action)
         }
         this.callbacks.onRedraw()
