@@ -100,10 +100,10 @@ Submitted action: apply
 ## Why bypane
 
 - **Live folded activity without chat scrollback noise:** Coalesces repetitive `Read`/`Edit` bursts into per-file `+N -M` summaries, promotes tests/errors/subagents, and stays one keypress (`Enter` / `n`) away from opening a file or commenting on a step.
-- **Generative terminal UIs on demand:** Agents compose sliders, toggles, segmented pickers, meters, Gantt/step timelines, and reactive `{{expr}}` formulas with `bypane ui`, or run full custom TypeScript/JavaScript `tui-sdk` apps (shaders, canvases, animations, mouse drag) in isolated workers with `bypane app`.
+- **Generative terminal UIs powered by [`@json-render/tui`](https://github.com/vercel-labs/json-render):** Agents compose standard `@json-render/tui` specs (all 16 built-in widgets — `Stack`, `Text`, `Markdown`, `Tabs`, `ScrollArea`, `Table`, `Input`, `Textarea`, `Listbox`, `CheckboxGroup`, `Button`, `Dialog`/`confirm`, `Sparkline`, `Meter`, `Chart`, `Canvas` — plus `bypane`'s 4 registered custom controls: `Slider`, `Toggle`, `Segmented`, `Timeline`) with live JSON patches and `$bindState`/`$template`/`$cond` bindings via `bypane ui`, or run full custom TypeScript/JavaScript `tui-sdk` apps in isolated workers with `bypane app`.
 - **Precision push-back with zero copy-paste (`n`, `s`):** Drag or double-click text in Markdown or code to attach a quoted comment (`Quote:` + `:start-end`), or leave notes scoped to a specific slider state or timeline stage. Submit buttons push immediately, and already-sent notes are never duplicated.
 - **Human-only gates (`ask`, `--wait`):** Decisions and submit buttons stay strictly human-gated so agents can propose defaults while you keep final approval.
-- **Instant, terminal-native footprint:** Built on `tui-sdk` with zero extra runtime dependencies (~2 ms startup / ~4 MB RAM as a ~2 MB native binary via `scriptc`, or direct Node.js 24 execution with 60 fps cell-diff rendering).
+- **Lightweight, terminal-native footprint:** Built on `tui-sdk` + `@json-render/tui` with direct Node.js 24 execution and 60 fps cell-diff rendering.
 
 ## Quick Start
 
@@ -170,7 +170,7 @@ bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
 
 ### Architecture & Performance
 
-`bypane` has zero third-party runtime dependencies beyond [`tui-sdk`](https://tui-sdk.dev). The live TUI pane, CLI commands, and MCP server communicate over a per-window Unix domain socket (scoped by Herdr tab, Rex window, tmux window, Ghostty tab, working directory, or `--session <name>`).
+`bypane` is built on [`tui-sdk`](https://tui-sdk.dev) and [`@json-render/tui`](https://github.com/vercel-labs/json-render) (`@json-render/core`, `@json-render/tui`, and `zod`). Each `ui` tab runs a retained `TuiSession` rendered inside the tab body with `bypane`'s 4 custom controls (`Slider`, `Toggle`, `Segmented`, `Timeline`) registered alongside `standardComponents`. The live TUI pane, CLI commands, and MCP server communicate over a per-window Unix domain socket (scoped by Herdr tab, Rex window, tmux window, Ghostty tab, working directory, or `--session <name>`).
 
 Custom apps (`bypane app`) run in isolated Node 24 child processes with native TypeScript support and a module hook that resolves `"tui"`, `"tui/*"`, and `"bypane/primitives"` from any path or inline code string. Workers stream binary `Cells` buffers and incremental style tables over Node IPC, pause animation timers when inactive (0% background CPU), hot-reload on code changes, accept live state patches without restarting, and trap errors inside their own tab.
 
@@ -240,7 +240,7 @@ tail -n 200 app.log | bypane log --title "App Log"
 # Present a human-only decision prompt (blocks until submitted)
 bypane ask --title "Deploy" --prompt "Choose rollout" --option canary --option prod
 
-# Compose a declarative generative UI (sliders, timelines, reactive stats/charts)
+# Compose a declarative @json-render/tui UI (16 built-in widgets + Slider/Toggle/Segmented/Timeline, live patches)
 cat tuner.json | bypane ui --id tuner --title "Rollout Tuner" --wait
 
 # Run a custom tui-sdk TypeScript app (or stream live state without restarting)
@@ -272,7 +272,7 @@ bypane update [--check | --global | --disable | --enable]
 
 - `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, `app`, or `activity` tabs
 - `bypane_activity`: push semantic phases/milestones/notes (auto-negotiates with hooks via `hooksActive`), open the rail (`open: true`), or toggle `autoOpen: false|true` in config
-- `bypane_ui`: compose a declarative generative UI tree with `{{expr}}` formulas and optional `wait: true` human submission
+- `bypane_ui`: render or live-patch a `@json-render/tui` spec (`spec`, `patches`, `statePatch`) using 16 built-in widgets + `Slider`/`Toggle`/`Segmented`/`Timeline`, confirm dialogs, and optional `wait: true` human submission
 - `bypane_app`: run arbitrary TypeScript/JavaScript `tui` SDK code (`path` or inline `code`) in an isolated worker, stream live `state` patches, or block with `wait: true`
 - `bypane_append_log`: append lines to an open log tab
 - `bypane_ask`: show a human-gated `select`, `multiselect`, `text`, or `confirm` prompt
