@@ -1468,10 +1468,9 @@ export class WorkspaceStore {
           preserveState: preserve,
         })
       }
-    } else if (hasPatches || hasStatePatch) {
+    } else if (hasPatches) {
       pendingUpdates.push({
-        patches: hasPatches ? input.patches : undefined,
-        statePatch: hasStatePatch ? input.statePatch : undefined,
+        patches: input.patches,
         preserveState: true,
       })
     }
