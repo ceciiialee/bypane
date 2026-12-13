@@ -404,7 +404,7 @@ export class UiSessionManager {
     }
 
     const session = createSession({
-      spec: normalizedSpec,
+      spec: { ...normalizedSpec, state: cloneJson(initialState) },
       state: initialState,
       actions: {
         submit: (params, ctx) => {
