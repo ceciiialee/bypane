@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs"
 import { createConnection, createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -204,6 +204,36 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+function acquireDockLock(lockPath: string): boolean {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, "wx")
+      closeSync(fd)
+      return true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") return false
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > 5000) {
+          unlinkSync(lockPath)
+          continue
+        }
+      } catch {
+        continue
+      }
+      return false
+    }
+  }
+  return false
+}
+
+function releaseDockLock(lockPath: string): void {
+  try {
+    unlinkSync(lockPath)
+  } catch {
+    // Ignore missing lock cleanup.
+  }
+}
+
 export interface SendOptions {
   autoDock?: boolean
   timeoutMs?: number
@@ -246,26 +276,37 @@ export async function sendIpc(
 
     const cfg = loadConfig()
     if (options.autoDock !== false && cfg.autoDock && canAutoDock()) {
-      const docked = autoDockPane(session)
-      if (!docked.ok) {
-        throw new Error(
-          `bypane is not running for session "${session}" and auto-dock failed (${docked.error}). Start \`bypane --session ${session}\` in another pane.`,
-        )
-      }
-      const deadline = Date.now() + 4000
-      while (Date.now() < deadline) {
-        await sleep(60)
-        if (!existsSync(path)) continue
-        try {
-          return await sendOnce(path, req, timeoutMs)
-        } catch (retryErr) {
-          const rc = (retryErr as NodeJS.ErrnoException).code
-          if (rc !== "ENOENT" && rc !== "ECONNREFUSED") throw retryErr
+      const lockPath = `${path}.dock.lock`
+      const ownLock = acquireDockLock(lockPath)
+      let dockedVia = "companion"
+      if (ownLock) {
+        const docked = autoDockPane(session)
+        if (!docked.ok) {
+          releaseDockLock(lockPath)
+          throw new Error(
+            `bypane is not running for session "${session}" and auto-dock failed (${docked.error}). Start \`bypane --session ${session}\` in another pane.`,
+          )
         }
+        dockedVia = docked.via ?? dockedVia
       }
-      throw new Error(
-        `Auto-docked bypane via ${docked.via}, but socket did not become ready within 4s.`,
-      )
+      try {
+        const deadline = Date.now() + 4000
+        while (Date.now() < deadline) {
+          await sleep(60)
+          if (!existsSync(path)) continue
+          try {
+            return await sendOnce(path, req, timeoutMs)
+          } catch (retryErr) {
+            const rc = (retryErr as NodeJS.ErrnoException).code
+            if (rc !== "ENOENT" && rc !== "ECONNREFUSED") throw retryErr
+          }
+        }
+        throw new Error(
+          `Auto-docked bypane via ${dockedVia}, but socket did not become ready within 4s.`,
+        )
+      } finally {
+        if (ownLock) releaseDockLock(lockPath)
+      }
     }
 
     throw new Error(

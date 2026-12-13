@@ -19,6 +19,7 @@ export interface HerdrIdentity {
 }
 
 let cachedRex: RexIdentity | null | undefined
+let cachedRexBlockKey: string | undefined
 
 export function detectHerdrIdentity(): HerdrIdentity | null {
   if (process.env.HERDR_ENV !== "1" && !process.env.HERDR_PANE_ID) {
@@ -75,7 +76,9 @@ export function detectRexIdentity(): RexIdentity | null {
   if (!process.env.REX_BLOCK && !process.env.REX_SERVER) {
     return null
   }
-  if (cachedRex !== undefined) return cachedRex
+  const cacheKey = `${process.env.REX_BLOCK ?? ""}|${process.env.REX_SERVER ?? ""}`
+  if (cachedRex !== undefined && cachedRexBlockKey === cacheKey) return cachedRex
+  cachedRexBlockKey = cacheKey
   let parsed = runRexWhoami(process.env)
   if ((!parsed || !parsed.window_id) && process.env.REX_BLOCK) {
     const fallbackEnv = { ...process.env }
@@ -95,6 +98,41 @@ export function detectRexIdentity(): RexIdentity | null {
   }
   cachedRex = process.env.REX_BLOCK ? { blockId: process.env.REX_BLOCK } : null
   return cachedRex
+}
+
+export function parseRexWindowHasBypane(jsonText: string, windowId?: string): boolean {
+  try {
+    const parsed = JSON.parse(jsonText) as {
+      blocks?: Array<{ label?: string; placement?: string; window_id?: string }>
+    }
+    if (!Array.isArray(parsed.blocks)) return false
+    return parsed.blocks.some(
+      (b) =>
+        b &&
+        b.label === "bypane" &&
+        b.placement === "placed" &&
+        (!windowId || !b.window_id || b.window_id === windowId),
+    )
+  } catch {
+    return false
+  }
+}
+
+function rexWindowHasBypane(rex: RexIdentity | null, env: NodeJS.ProcessEnv): boolean {
+  const args = ["block", "ls", "--json"]
+  if (rex?.sessionId) args.push("-s", rex.sessionId)
+  if (rex?.windowId) args.push("-w", rex.windowId)
+  try {
+    const out = execFileSync("rex", args, {
+      encoding: "utf8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "ignore"],
+      env,
+    })
+    return parseRexWindowHasBypane(out, rex?.windowId)
+  } catch {
+    return false
+  }
 }
 
 export function detectTmuxWindow(): { windowId: string; paneId: string } | null {
@@ -515,6 +553,13 @@ export function autoDockPane(
   }
 
   if (process.env.REX_BLOCK || process.env.REX_SERVER) {
+    const rex = detectRexIdentity()
+    if (session.startsWith("rex-") && rexWindowHasBypane(rex, process.env)) {
+      if (rex?.windowId && session === `rex-${sanitizeKey(rex.windowId)}`) {
+        return { ok: true, via: "rex" }
+      }
+      return { ok: false, error: "a bypane pane is already open in this Rex window" }
+    }
     const baseRexArgs = [
       "split",
       `--split=${cfg.splitDirection}`,
@@ -523,8 +568,11 @@ export function autoDockPane(
       "--label=bypane",
       "--shell=none",
     ]
-    const runSplit = (blockId: string | undefined, env: NodeJS.ProcessEnv): void => {
+    const runSplit = (blockId: string | undefined, env: NodeJS.ProcessEnv, scopeToWindow = false): void => {
       const rexArgs = blockId ? [...baseRexArgs, "-b", blockId] : [...baseRexArgs]
+      if (scopeToWindow && rex?.sessionId && rex?.windowId) {
+        rexArgs.push("-s", rex.sessionId, "-w", rex.windowId)
+      }
       rexArgs.push("--", launch.cmd, ...launch.args)
       execFileSync("rex", rexArgs, {
         encoding: "utf8",
@@ -541,7 +589,7 @@ export function autoDockPane(
         try {
           const fallbackEnv = { ...process.env }
           delete fallbackEnv.REX_BLOCK
-          runSplit(undefined, fallbackEnv)
+          runSplit(undefined, fallbackEnv, true)
           return { ok: true, via: "rex" }
         } catch (fallbackErr) {
           return { ok: false, error: `rex split failed: ${(fallbackErr as Error).message}` }
