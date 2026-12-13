@@ -566,6 +566,7 @@ export class WorkspaceStore {
     if (edits.size > 0) this.humanChecklistEdits.set(surfaceId, edits)
     s.content = next.content
     s.checklist = next.checklist
+    s.checklistDirty = true
     s.updatedAt = Date.now()
     this.notify()
     return true
@@ -1978,10 +1979,22 @@ export function formatFeedbackSummary(surface: Surface, options?: FeedbackFormat
   const lines: string[] = [`[bypane · ${surface.title} (${surface.kind})]`]
 
   if (surface.kind === "markdown") {
-    if (surface.selection?.text) {
-      lines.push(`Quote: ${compactQuote(surface.selection.text, 280)}`)
+    const hasQuote = Boolean(surface.selection?.text)
+    if (hasQuote) {
+      lines.push(`Quote: ${compactQuote(surface.selection!.text, 280)}`)
     }
-    if (surface.checklist.length > 0) {
+    const pendingNotes = singleNote
+      ? [singleNote]
+      : options?.includeAllNotes
+        ? surface.notes
+        : surface.notes.filter((n) => n.sentAt === undefined)
+    const includeChecklist =
+      surface.checklist.length > 0 &&
+      !hasQuote &&
+      (Boolean(options?.includeAllNotes) ||
+        Boolean(surface.checklistDirty) ||
+        pendingNotes.length === 0)
+    if (includeChecklist) {
       const done = surface.checklist.filter((c) => c.checked).map((c) => c.text)
       const todo = surface.checklist.filter((c) => !c.checked).map((c) => c.text)
       if (done.length > 0) lines.push(`Checked (${done.length}): ${done.join("; ")}`)

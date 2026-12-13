@@ -2847,3 +2847,57 @@ test("Unified diff surface renders git diffs and untracked files, toggles with A
     rmSync(repoDir, { recursive: true, force: true })
   }
 })
+
+test("Quoted notes on Markdown omit the checklist, and 's' sends even when a checklist with S-items has focus", () => {
+  const store = new WorkspaceStore("test-md-quote-and-s")
+  store.present({
+    id: "doc-check",
+    kind: "markdown",
+    title: "Release Spec",
+    content: "# Release Spec\n\nKeep latency under 30ms.\n\n- [ ] Ship release\n- [ ] Sync docs\n",
+    origin: { mux: "rex", paneId: "block:test-origin" },
+  })
+  const sent: string[] = []
+  const ui = createBypaneUi(store, "/tmp/test.sock", {
+    onSendFeedback: (_s, summary) => {
+      sent.push(summary)
+      return { ok: true, via: "mock-rex" }
+    },
+  })
+  const app = createTestApp({ columns: 84, rows: 22, mouse: true, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+
+  // 1. Drag-select prose and press 'n' -> sends Quote + Note ONLY (must NOT dump checklist).
+  const hit = app.find("latency under 30ms")
+  assert.ok(hit)
+  app.input(sgrDrag(hit.x, hit.y, hit.x + "latency under 30ms".length - 1, hit.y))
+  app.press("n")
+  app.type("make this p99 specifically")
+  app.press("enter")
+
+  assert.equal(sent.length, 1)
+  assert.ok(sent[0]!.includes('Quote: "latency under 30ms"'))
+  assert.ok(sent[0]!.includes("Note: make this p99 specifically"))
+  assert.ok(!sent[0]!.includes("Unchecked"), `Quoted note must not dump checklist, got:\n${sent[0]}`)
+  assert.ok(!sent[0]!.includes("Ship release"))
+
+  // 2. Queue a note with 'c', Tab into the checklist (whose items start with 'S'), and press 's':
+  //    's' must trigger Send (not CheckboxGroup typeahead) and send only the queued note without untouched checklist.
+  app.input(sgrDrag(hit.x, hit.y, hit.x + "latency".length - 1, hit.y))
+  app.press("c")
+  app.type("check cold starts too")
+  app.press("enter")
+  assert.equal(sent.length, 1)
+
+  app.press("tab") // focus CheckboxGroup ("Ship release" / "Sync docs")
+  app.press("s")
+  assert.equal(sent.length, 2, "'s' must send instead of being swallowed by checklist typeahead")
+  assert.ok(sent[1]!.includes("check cold starts too"))
+  assert.ok(!sent[1]!.includes("Unchecked"), `Sending untouched checklist alongside queued note should omit checklist, got:\n${sent[1]}`)
+
+  // 3. Toggle a checkbox while checklist has focus, then press 's' -> sends updated checklist state!
+  app.press("space")
+  app.press("s")
+  assert.equal(sent.length, 3)
+  assert.ok(sent[2]!.includes("Checked (1): Ship release"))
+  assert.ok(sent[2]!.includes("Unchecked (1): Sync docs"))
+})

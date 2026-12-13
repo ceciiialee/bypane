@@ -130,6 +130,42 @@ export function createBypaneUi(
   const focusedAppRev = new Map<string, number>()
   const dragSelections = new Map<string, DragSelection>()
 
+  const CHECKLIST_RELEASED_KEYS = new Set([
+    "n",
+    "c",
+    "s",
+    "o",
+    "g",
+    "y",
+    "w",
+    "q",
+    "?",
+    "[",
+    "]",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+  ])
+  const TABLE_RELEASED_KEYS = new Set([...CHECKLIST_RELEASED_KEYS, "r", "/"])
+
+  function releaseWorkspaceHotkeys(frame: Frame, keysToRelease: ReadonlySet<string>): void {
+    const last = frame.focusables[frame.focusables.length - 1]
+    if (!last) return
+    const origKeys = last.keys
+    last.keys = (key) => {
+      if (key.name === "char" && !key.ctrl && !key.alt && keysToRelease.has(key.text)) {
+        return false
+      }
+      return origKeys(key)
+    }
+  }
+
   function clearSelection(surface: Surface | undefined): void {
     if (!surface) return
     dragSelections.delete(surface.id)
@@ -617,7 +653,10 @@ export function createBypaneUi(
             store.updateChecklist(surface.id, vals)
           },
         },
-        (root) => CheckboxGroup.Content(root, listRect),
+        (root) => {
+          CheckboxGroup.Content(root, listRect)
+          releaseWorkspaceHotkeys(frame, CHECKLIST_RELEASED_KEYS)
+        },
       )
     }
 
@@ -1011,7 +1050,10 @@ export function createBypaneUi(
             store.setToast("Row selected — press 's' to send or 'y' to copy", "info", 2000)
           },
         },
-        (root) => Table.Content(root, inset(tableArea, [0, 1])),
+        (root) => {
+          Table.Content(root, inset(tableArea, [0, 1]))
+          releaseWorkspaceHotkeys(frame, TABLE_RELEASED_KEYS)
+        },
       )
     }
 
@@ -1878,6 +1920,9 @@ export function createBypaneUi(
       } else {
         for (const n of active.notes) {
           if (n.sentAt === undefined) n.sentAt = now
+        }
+        if (active.kind === "markdown") {
+          active.checklistDirty = false
         }
       }
       store.setToast(

@@ -71,6 +71,8 @@ export interface MarkdownSurface extends SurfaceBase {
   kind: "markdown"
   content: string
   checklist: ChecklistItem[]
+  /** True after the user toggles a checklist item until sent via `s`. */
+  checklistDirty?: boolean
   /** Active user-highlighted fragment in the Markdown preview. */
   selection?: TextSelection
 }
