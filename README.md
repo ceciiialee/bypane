@@ -148,9 +148,11 @@ bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
 
 | Key | Action |
 | :--- | :--- |
-| `Drag` / `Double-click` | Highlight a text fragment in Markdown or code (`n` comment, `y` copy, `Esc` clear) |
-| `n` or `Ctrl+E` | Add a state- or quote-scoped note (`Enter` saves and sends immediately to chat) |
-| `s` or `Ctrl+S` | Push current state and any unsent notes straight into the agent pane |
+| `Drag` / `Double-click` | Highlight a text fragment in Markdown, code, or diff (`n` send note, `c` queue note, `y` copy, `Esc` clear) |
+| `n` or `Ctrl+E` | Add a state- or quote-scoped note (`Enter` sends immediately, `Ctrl+Q` toggles batch queue) |
+| `c` | Queue a scoped comment for batch send (`s` sends all queued notes as one message) |
+| `s` or `Ctrl+S` | Push current state and any queued notes straight into the agent pane |
+| `d` / `f` | Open git diff (from Activity or a file tab) / open full file (from a diff tab) |
 | `o` or `Ctrl+O` | Open the current file or image on your local machine (`rex open` / `open`) |
 | `g` | Jump focus back to the origin pane (Rex, Herdr, tmux, Ghostty) |
 | `1–9` / `[` `]` | Switch tabs (or click with mouse) |
@@ -240,8 +242,13 @@ tail -n 200 app.log | bypane log --title "App Log"
 # Present a human-only decision prompt (blocks until submitted)
 bypane ask --title "Deploy" --prompt "Choose rollout" --option canary --option prod
 
+# Review a unified git diff (working tree, specific file, staged, or piped stdin)
+bypane diff src/server.ts --id server-diff
+git diff main | bypane diff --title "PR Diff"
+
 # Compose a declarative @json-render/tui UI (16 built-in widgets + Slider/Toggle/Segmented/Timeline, live patches)
 cat tuner.json | bypane ui --id tuner --title "Rollout Tuner" --wait
+bypane ui --id tuner --patch-state '{"p99":18,"status":"verified"}'
 
 # Run a custom tui-sdk TypeScript app (or stream live state without restarting)
 bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
@@ -270,9 +277,9 @@ bypane update [--check | --global | --disable | --enable]
 
 `bypane setup` (or `bypane mcp setup`) registers `bypane mcp` automatically in detected agents (Claude Code, Codex, Antigravity, OpenCode, Cursor) so `bypane_*` tools appear directly in the agent's tool list:
 
-- `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, `app`, or `activity` tabs
+- `bypane_present`: create or update `markdown`, `file`, `diff`, `image`, `table`, `chart`, `log`, `ui`, `app`, or `activity` tabs
 - `bypane_activity`: push semantic phases/milestones/notes (auto-negotiates with hooks via `hooksActive`), open the rail (`open: true`), or toggle `autoOpen: false|true` in config
-- `bypane_ui`: render or live-patch a `@json-render/tui` spec (`spec`, `patches`, `statePatch`) using 16 built-in widgets + `Slider`/`Toggle`/`Segmented`/`Timeline`, confirm dialogs, and optional `wait: true` human submission
+- `bypane_ui`: render or live-patch a `@json-render/tui` spec (`spec`, `patches`, `statePatch`/`patchState`) using 16 built-in widgets + `Slider`/`Toggle`/`Segmented`/`Timeline`, confirm dialogs, and optional `wait: true` human submission
 - `bypane_app`: run arbitrary TypeScript/JavaScript `tui` SDK code (`path` or inline `code`) in an isolated worker, stream live `state` patches, or block with `wait: true`
 - `bypane_append_log`: append lines to an open log tab
 - `bypane_ask`: show a human-gated `select`, `multiselect`, `text`, or `confirm` prompt

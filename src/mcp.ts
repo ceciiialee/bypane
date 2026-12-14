@@ -21,9 +21,9 @@ function readPackageVersion(): string {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
       version?: string
     }
-    return typeof pkg.version === "string" ? pkg.version : "0.6.2"
+    return typeof pkg.version === "string" ? pkg.version : "0.7.1"
   } catch {
-    return "0.6.2"
+    return "0.7.1"
   }
 }
 
@@ -46,10 +46,12 @@ const TOOLS: McpToolDef[] = [
       required: ["kind"],
       properties: {
         id: { type: "string", description: "Stable surface ID to update an existing tab in place." },
-        kind: { type: "string", enum: ["markdown", "file", "image", "table", "chart", "log", "ui", "app"] },
+        kind: { type: "string", enum: ["markdown", "file", "diff", "image", "table", "chart", "log", "ui", "app"] },
         title: { type: "string", description: "Short tab title." },
         focus: { type: "boolean", description: "Whether to focus this tab (default true for new tabs)." },
         content: { type: "string", description: "Markdown or inline text content (for kind=markdown or file)." },
+        diff: { type: "string", description: "Unified diff text (for kind=diff; omit to compute via git diff)." },
+        base: { type: "string", description: "Git ref to diff against (for kind=diff; default HEAD, or 'staged')." },
         resetChecklist: {
           type: "boolean",
           description: "For kind=markdown: clear preserved human checkbox edits and apply incoming checklist states verbatim.",
@@ -101,6 +103,10 @@ const TOOLS: McpToolDef[] = [
           type: "object",
           description: "Optional state keys or JSON Pointer paths applied in place to an existing kind=ui surface.",
         },
+        patchState: {
+          type: "object",
+          description: "Alias for `statePatch`.",
+        },
         state: {
           type: "object",
           description: "Optional initial state merged into spec.state (for kind=ui).",
@@ -117,12 +123,12 @@ const TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string", description: "Stable surface ID to update in place." },
+        id: { type: "string", description: "Stable surface ID to update in place (or patch state on an existing UI)." },
         title: { type: "string", description: "Short tab title." },
         spec: {
           type: "object",
           description:
-            "Standard @json-render/tui Spec: `{ root: '<id>', state?: {...}, elements: { '<id>': { type, props, children, on?, visible?, repeat?, watch? } } }`.",
+            "Standard @json-render/tui Spec: `{ root: '<id>', state?: {...}, elements: { '<id>': { type, props, children, on?, visible?, repeat?, watch? } } }`. Omit when sending a `statePatch`/`patchState`-only update to an existing `id`.",
         },
         patches: {
           type: "array",
@@ -132,6 +138,10 @@ const TOOLS: McpToolDef[] = [
         statePatch: {
           type: "object",
           description: "Optional state updates (top-level keys or JSON Pointer paths like `/replicas`) applied in place via `session.setValue`.",
+        },
+        patchState: {
+          type: "object",
+          description: "Alias for `statePatch`. State keys to overwrite on an existing UI surface without resetting human-edited controls.",
         },
         state: { type: "object", description: "Optional initial state merged into `spec.state`." },
         preserveState: { type: "boolean", description: "Preserve user edits on in-place `spec` updates (default true)." },
@@ -393,7 +403,7 @@ export async function handleMcpToolCall(
     if (args.kind === "ui") {
       const hasValidSpec = isObj(args.spec) && typeof args.spec.root === "string" && isObj(args.spec.elements)
       const hasPatches = Array.isArray(args.patches) && args.patches.length > 0
-      const hasStatePatch = isObj(args.statePatch)
+      const hasStatePatch = isObj(args.statePatch) || isObj(args.patchState)
       if (!hasValidSpec && !hasPatches && !hasStatePatch) {
         return {
           text: "bypane_present with kind='ui' requires a valid @json-render/tui `spec` ({ root, elements }), `patches`, or `statePatch`.",
@@ -415,9 +425,10 @@ export async function handleMcpToolCall(
         : undefined
     const patches = Array.isArray(args.patches) ? (args.patches as JsonPatch[]) : undefined
     const statePatch = isObj(args.statePatch) ? args.statePatch : undefined
-    if (!spec && (!patches || patches.length === 0) && !statePatch) {
+    const patchState = isObj(args.patchState) ? args.patchState : undefined
+    if (!spec && (!patches || patches.length === 0) && !statePatch && !patchState) {
       return {
-        text: "bypane_ui requires a valid @json-render/tui `spec` ({ root, elements }), `patches`, or `statePatch`.",
+        text: "bypane_ui requires a valid @json-render/tui `spec` ({ root, elements }), `patches`, or `statePatch`/`patchState`.",
         isError: true,
       }
     }
@@ -429,6 +440,7 @@ export async function handleMcpToolCall(
       patches,
       statePatch,
       state: isObj(args.state) ? args.state : undefined,
+      patchState,
       preserveState: typeof args.preserveState === "boolean" ? args.preserveState : undefined,
       wait: Boolean(args.wait),
       origin,

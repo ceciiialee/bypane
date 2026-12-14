@@ -3,6 +3,7 @@ import { readFileSync, statSync } from "node:fs"
 import { basename, extname, resolve } from "node:path"
 import { type ActivityEvent, aggregateActivity } from "./activity.ts"
 import { describeActivitySelection } from "./activity-surface.ts"
+import { computeGitDiff, parseUnifiedDiff } from "./diff.ts"
 import { decodePng, isPngBuffer } from "./png.ts"
 import type {
   ActivitySurface,
@@ -12,6 +13,7 @@ import type {
   AskSurface,
   ChartSurface,
   ChecklistItem,
+  DiffSurface,
   FileSurface,
   ImageSurface,
   LogSurface,
@@ -20,6 +22,7 @@ import type {
   PresentAppInput,
   PresentAskInput,
   PresentChartInput,
+  PresentDiffInput,
   PresentFileInput,
   PresentImageInput,
   PresentInput,
@@ -360,7 +363,9 @@ export class WorkspaceStore {
     const incomingPath =
       input.kind === "file" || input.kind === "image"
         ? resolve(input.origin?.cwd ?? process.cwd(), input.path)
-        : undefined
+        : input.kind === "diff" && input.path
+          ? resolve(input.origin?.cwd ?? process.cwd(), input.path)
+          : undefined
     const compatibleKind = Boolean(
       existing &&
         (existing.kind === input.kind ||
@@ -369,8 +374,9 @@ export class WorkspaceStore {
     )
     const sameFileTarget =
       !existing ||
-      (input.kind !== "file" && input.kind !== "image") ||
-      ((existing.kind === "file" || existing.kind === "image") && existing.path === incomingPath)
+      (input.kind !== "file" && input.kind !== "image" && input.kind !== "diff") ||
+      ((existing.kind === "file" || existing.kind === "image") && existing.path === incomingPath) ||
+      (existing.kind === "diff" && input.kind === "diff" && existing.path === incomingPath)
     const preserveNotes = compatibleKind && sameFileTarget
     const existingNotes = preserveNotes && existing ? existing.notes : []
     const createdAt = existing && preserveNotes ? existing.createdAt : now
@@ -398,6 +404,9 @@ export class WorkspaceStore {
         break
       case "file":
         surface = this.buildFileOrImage(id, input, existingNotes, createdAt, now)
+        break
+      case "diff":
+        surface = this.buildDiff(id, input, existingNotes, createdAt, now)
         break
       case "image":
         surface = this.buildImage(id, input, existingNotes, createdAt, now)
@@ -558,6 +567,7 @@ export class WorkspaceStore {
     if (edits.size > 0) this.humanChecklistEdits.set(surfaceId, edits)
     s.content = next.content
     s.checklist = next.checklist
+    s.checklistDirty = true
     s.updatedAt = Date.now()
     this.notify()
     return true
@@ -1215,6 +1225,56 @@ export class WorkspaceStore {
     }
   }
 
+  private buildDiff(
+    id: string,
+    input: PresentDiffInput,
+    notes: Surface["notes"],
+    createdAt: number,
+    now: number,
+  ): DiffSurface {
+    const cwd = input.origin?.cwd ?? process.cwd()
+    let rawDiff = input.diff
+    let base = input.base
+    let absPath = input.path ? resolve(cwd, input.path) : undefined
+    let error: string | undefined
+
+    if (rawDiff === undefined) {
+      const computed = computeGitDiff({ path: input.path, base: input.base, cwd })
+      rawDiff = computed.diff
+      base = computed.base
+      absPath = computed.path ?? absPath
+      error = computed.error
+    }
+
+    const parsed = parseUnifiedDiff(rawDiff)
+    const fallbackTitle = absPath
+      ? `${basename(absPath)} (diff)`
+      : parsed.files.length === 1
+        ? `${basename(parsed.files[0]!)} (diff)`
+        : base
+          ? `Diff (${base})`
+          : "Diff"
+
+    return {
+      id,
+      kind: "diff",
+      title: input.title || fallbackTitle,
+      diff: rawDiff,
+      ...(absPath ? { path: absPath } : {}),
+      ...(base ? { base } : {}),
+      lines: parsed.lines,
+      added: parsed.added,
+      removed: parsed.removed,
+      files: parsed.files,
+      ...(error ? { error } : {}),
+      origin: input.origin,
+      notes,
+      unread: false,
+      createdAt,
+      updatedAt: now,
+    }
+  }
+
   private buildImage(
     id: string,
     input: PresentImageInput,
@@ -1449,8 +1509,12 @@ export class WorkspaceStore {
           },
     )
 
-    if (input.statePatch) {
-      for (const [key, value] of Object.entries(input.statePatch)) {
+    const effectiveStatePatch =
+      input.statePatch || input.patchState
+        ? { ...(input.patchState ?? {}), ...(input.statePatch ?? {}) }
+        : undefined
+    if (effectiveStatePatch) {
+      for (const [key, value] of Object.entries(effectiveStatePatch)) {
         const path = key.startsWith("/") ? key : `/${key}`
         setByPath(state, path, value)
       }
@@ -1458,14 +1522,14 @@ export class WorkspaceStore {
 
     const pendingUpdates: UiPendingUpdate[] = prev ? [...prev.pendingUpdates] : []
     const hasPatches = Boolean(input.patches && input.patches.length > 0)
-    const hasStatePatch = Boolean(input.statePatch && Object.keys(input.statePatch).length > 0)
+    const hasStatePatch = Boolean(effectiveStatePatch && Object.keys(effectiveStatePatch).length > 0)
     const hasStateOverride = Boolean(input.state && Object.keys(input.state).length > 0)
     if (prev) {
       if (incomingSpec || hasPatches || hasStatePatch || hasStateOverride) {
         pendingUpdates.push({
           spec: input.spec,
           patches: hasPatches ? input.patches : undefined,
-          statePatch: hasStatePatch ? input.statePatch : hasStateOverride && !incomingSpec ? input.state : undefined,
+          statePatch: hasStatePatch ? effectiveStatePatch : hasStateOverride && !incomingSpec ? input.state : undefined,
           stateOverride: incomingSpec && hasStateOverride ? input.state : undefined,
           preserveState: preserve,
         })
@@ -1667,6 +1731,17 @@ export class WorkspaceStore {
           ...(surface.highlightStart !== undefined ? { highlightStart: surface.highlightStart } : {}),
           ...(surface.highlightEnd !== undefined ? { highlightEnd: surface.highlightEnd } : {}),
         }
+      case "diff":
+        return {
+          ...base,
+          ...(surface.path ? { path: surface.path } : {}),
+          ...(surface.base ? { base: surface.base } : {}),
+          filesCount: surface.files.length,
+          added: surface.added,
+          removed: surface.removed,
+          linesCount: surface.lines.length,
+          ...(surface.error ? { error: surface.error } : {}),
+        }
       case "image":
         return {
           ...base,
@@ -1731,6 +1806,10 @@ export class WorkspaceStore {
   }
 
   serializeSurface(surface: Surface): Record<string, unknown> {
+    if (surface.kind === "diff") {
+      const { lines: _omitLines, ...rest } = surface
+      return { ...rest, linesCount: surface.lines.length }
+    }
     if (surface.kind === "image") {
       const { rgba: _omit, ...rest } = surface
       return { ...rest, hasPixels: Boolean(surface.rgba) }
@@ -1898,6 +1977,18 @@ export function captureNoteContext(surface: Surface): string | undefined {
     }
     return name
   }
+  if (surface.kind === "diff") {
+    const fileName = surface.selection?.filePath || (surface.path ? basename(surface.path) : surface.files[0])
+    if (surface.selection?.text) {
+      const s = surface.selection.startLine
+      const e = surface.selection.endLine
+      const range = s !== undefined ? `:L${s}${e && e !== s ? `-${e}` : ""}` : ""
+      return `${fileName ? `${fileName}${range} ` : ""}${compactQuote(surface.selection.text, 80)}`
+    }
+    return fileName
+      ? `${fileName} (${surface.base || "diff"} +${surface.added} -${surface.removed})`
+      : `${surface.base || "diff"} +${surface.added} -${surface.removed}`
+  }
   if (surface.kind === "markdown") {
     if (surface.selection?.text) {
       return compactQuote(surface.selection.text, 100)
@@ -1948,10 +2039,22 @@ export function formatFeedbackSummary(surface: Surface, options?: FeedbackFormat
   const lines: string[] = [`[bypane · ${surface.title} (${surface.kind})]`]
 
   if (surface.kind === "markdown") {
-    if (surface.selection?.text) {
-      lines.push(`Quote: ${compactQuote(surface.selection.text, 280)}`)
+    const hasQuote = Boolean(surface.selection?.text)
+    if (hasQuote) {
+      lines.push(`Quote: ${compactQuote(surface.selection!.text, 280)}`)
     }
-    if (surface.checklist.length > 0) {
+    const pendingNotes = singleNote
+      ? [singleNote]
+      : options?.includeAllNotes
+        ? surface.notes
+        : surface.notes.filter((n) => n.sentAt === undefined)
+    const includeChecklist =
+      surface.checklist.length > 0 &&
+      !hasQuote &&
+      (Boolean(options?.includeAllNotes) ||
+        Boolean(surface.checklistDirty) ||
+        pendingNotes.length === 0)
+    if (includeChecklist) {
       const done = surface.checklist.filter((c) => c.checked).map((c) => c.text)
       const todo = surface.checklist.filter((c) => !c.checked).map((c) => c.text)
       if (done.length > 0) lines.push(`Checked (${done.length}): ${done.join("; ")}`)
@@ -1962,6 +2065,18 @@ export function formatFeedbackSummary(surface: Surface, options?: FeedbackFormat
     const end = surface.selection?.endLine ?? surface.highlightEnd
     const range = start !== undefined ? `:${start}${end && end !== start ? `-${end}` : ""}` : ""
     lines.push(`File: ${surface.path}${range}`)
+    if (surface.selection?.text) {
+      lines.push(`Quote: ${compactQuote(surface.selection.text, 280)}`)
+    }
+  } else if (surface.kind === "diff") {
+    const target = surface.selection?.filePath ?? surface.path ?? (surface.files.length === 1 ? surface.files[0] : undefined)
+    const start = surface.selection?.startLine
+    const end = surface.selection?.endLine
+    const range = start !== undefined ? `:${start}${end && end !== start ? `-${end}` : ""}` : ""
+    const stats = `+${surface.added} -${surface.removed}`
+    lines.push(
+      `Diff: ${target ? `${target}${range}` : `${surface.files.length} files`} (${surface.base ? `${surface.base} · ` : ""}${stats})`,
+    )
     if (surface.selection?.text) {
       lines.push(`Quote: ${compactQuote(surface.selection.text, 280)}`)
     }
@@ -2045,7 +2160,7 @@ export function formatFeedbackSummary(surface: Surface, options?: FeedbackFormat
       ? surface.notes
       : surface.notes.filter((n) => n.sentAt === undefined)
     if (notes.length > 0) {
-      lines.push("Notes:")
+      lines.push(notes.length > 1 ? `Notes (${notes.length}):` : "Notes:")
       for (const n of notes) {
         lines.push(`- ${n.context ? `[${n.context}] ` : ""}${n.text}`)
       }
