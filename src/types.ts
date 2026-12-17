@@ -1,7 +1,18 @@
 import type { JsonPatch, Spec } from "@json-render/core"
 import type { ActivityEvent, ActivityViewMode } from "./activity.ts"
 
-export type SurfaceKind = "markdown" | "file" | "image" | "table" | "chart" | "log" | "ask" | "ui" | "app" | "activity"
+export type SurfaceKind =
+  | "markdown"
+  | "file"
+  | "diff"
+  | "image"
+  | "table"
+  | "chart"
+  | "log"
+  | "ask"
+  | "ui"
+  | "app"
+  | "activity"
 
 export interface SurfaceOrigin {
   /** Multiplexer kind where the surface was pushed from. */
@@ -47,9 +58,11 @@ export interface SurfaceBase {
 export interface TextSelection {
   /** Extracted highlighted text fragment. */
   text: string
-  /** Optional 1-based start line (for file surfaces). */
+  /** Optional file path (for multi-file diffs). */
+  filePath?: string
+  /** Optional 1-based start line (for file and diff surfaces). */
   startLine?: number
-  /** Optional 1-based end line (for file surfaces). */
+  /** Optional 1-based end line (for file and diff surfaces). */
   endLine?: number
 }
 
@@ -57,6 +70,8 @@ export interface MarkdownSurface extends SurfaceBase {
   kind: "markdown"
   content: string
   checklist: ChecklistItem[]
+  /** True after the user toggles a checklist item until sent via `s`. */
+  checklistDirty?: boolean
   /** Active user-highlighted fragment in the Markdown preview. */
   selection?: TextSelection
 }
@@ -71,6 +86,34 @@ export interface FileSurface extends SurfaceBase {
   highlightStart?: number
   highlightEnd?: number
   /** Active user-highlighted fragment in the code/text preview. */
+  selection?: TextSelection
+}
+
+export interface DiffLine {
+  kind: "file" | "hunk" | "add" | "del" | "ctx" | "meta"
+  sign: "+" | "-" | " " | ""
+  text: string
+  oldLine?: number
+  newLine?: number
+  filePath?: string
+}
+
+export interface DiffSurface extends SurfaceBase {
+  kind: "diff"
+  /** Raw unified diff text. */
+  diff: string
+  /** Optional resolved file/directory target path. */
+  path?: string
+  /** Optional git base label (e.g. "HEAD", "staged", "main"). */
+  base?: string
+  /** Parsed unified diff lines for rendering & selection. */
+  lines: DiffLine[]
+  added: number
+  removed: number
+  files: string[]
+  /** Optional error when computing a git diff failed. */
+  error?: string
+  /** Active user-highlighted fragment in the diff preview. */
   selection?: TextSelection
 }
 
@@ -244,6 +287,7 @@ export interface ActivitySurface extends SurfaceBase {
 export type Surface =
   | MarkdownSurface
   | FileSurface
+  | DiffSurface
   | ImageSurface
   | TableSurface
   | ChartSurface
@@ -273,6 +317,20 @@ export interface PresentFileInput {
   content?: string
   highlightStart?: number
   highlightEnd?: number
+  origin?: SurfaceOrigin
+  focus?: boolean
+}
+
+export interface PresentDiffInput {
+  id?: string
+  kind: "diff"
+  title?: string
+  /** Unified diff text. Omit to compute via `git diff` for `path` (or cwd). */
+  diff?: string
+  /** Optional file or directory path to diff against `base` (default HEAD). */
+  path?: string
+  /** Optional git ref to diff against (default "HEAD", or "staged" for `--cached`). */
+  base?: string
   origin?: SurfaceOrigin
   focus?: boolean
 }
@@ -346,6 +404,8 @@ export interface PresentUiInput {
   patches?: JsonPatch[]
   /** Optional state updates (top-level keys or JSON Pointer paths) applied in place via `session.setValue`. */
   statePatch?: Record<string, unknown>
+  /** Alias for `statePatch` (agent-updated state keys applied in place without resetting human-edited controls). */
+  patchState?: Record<string, unknown>
   /** Optional initial state merged into `spec.state`. */
   state?: Record<string, unknown>
   /** When true, marks this UI as awaiting human submit/exit. */
@@ -386,6 +446,7 @@ export interface PresentActivityInput {
 export type PresentInput =
   | PresentMarkdownInput
   | PresentFileInput
+  | PresentDiffInput
   | PresentImageInput
   | PresentTableInput
   | PresentChartInput

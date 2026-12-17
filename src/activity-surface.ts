@@ -302,6 +302,40 @@ export function toggleActivityExpandAll(surface: ActivitySurface): boolean {
   return !allExpanded
 }
 
+export function openActivityDiff(
+  store: WorkspaceStore,
+  surface: ActivitySurface,
+  entry: ActivityDisplayEntry,
+): boolean {
+  const isMultiGroup = entry.entryType === "rail" && Boolean(entry.row && entry.row.children.length > 1)
+  const filePath = !isMultiGroup ? (entry.file?.path ?? entry.child?.path ?? entry.row?.path) : undefined
+  if (!filePath) {
+    store.setToast("Select a file entry to view its diff", "info", 1800)
+    return false
+  }
+  const absPath = resolve(filePath)
+  const tabId = `diff-${createHash("sha256").update(absPath).digest("hex").slice(0, 12)}`
+  const opened = store.present({
+    id: tabId,
+    kind: "diff",
+    path: absPath,
+    origin: surface.origin,
+    focus: true,
+  })
+  if (opened.kind === "diff" && opened.error) {
+    store.setToast(`Diff unavailable: ${opened.error}`, "error", 2400)
+  } else if (opened.kind === "diff") {
+    store.setToast(
+      opened.lines.length > 0
+        ? `Opened diff: ${opened.title} (+${opened.added} -${opened.removed})`
+        : `No changes vs ${opened.base ?? "HEAD"}: ${basename(absPath)}`,
+      "info",
+      2000,
+    )
+  }
+  return true
+}
+
 export function openActivityEntry(store: WorkspaceStore, surface: ActivitySurface, entry: ActivityDisplayEntry): boolean {
   const isMultiGroup = entry.entryType === "rail" && Boolean(entry.row && entry.row.children.length > 1)
 
@@ -1083,7 +1117,7 @@ function drawInspectorStrip(
       .filter(Boolean)
       .join(" · ")
     pushWrapped(f.path, frame.theme.code, 2)
-    lines.push({ text: `${stats || "touched"} · Enter open file · n quote`, style: frame.theme.muted })
+    lines.push({ text: `${stats || "touched"} · Enter open file · d diff · n quote`, style: frame.theme.muted })
   } else if (entry.entryType === "child" && entry.child) {
     const c = entry.child
     header = c.displayPath || c.title
@@ -1091,7 +1125,9 @@ function drawInspectorStrip(
     if (c.command) pushWrapped(`$ ${c.command}`, frame.theme.code, 2)
     if (c.detail) pushWrapped(c.detail, frame.theme.muted, 2)
     lines.push({
-      text: c.path ? "Enter open file · Space collapse group · n quote" : "Enter open full · Space collapse group · n quote",
+      text: c.path
+        ? "Enter open file · d diff · Space collapse group · n quote"
+        : "Enter open full · Space collapse group · n quote",
       style: frame.theme.muted,
     })
   } else if (entry.row) {
@@ -1142,7 +1178,7 @@ function drawInspectorStrip(
       r.children.length > 1
         ? "Space expand list · Enter expand · n quote"
         : r.path
-          ? "Enter open file · n quote"
+          ? "Enter open file · d diff · n quote"
           : "Space expand inline · Enter open full · n quote"
     const trimmed = lines.slice(0, contentBudget)
     trimmed.push({ text: actionHint, style: frame.theme.muted })
