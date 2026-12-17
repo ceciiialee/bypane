@@ -10,7 +10,7 @@ export interface ParsedUnifiedDiff {
   files: string[]
 }
 
-const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/
+const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/
 
 function cleanDiffPath(raw: string): string {
   const trimmed = raw.trim().replace(/^"(.*)"$/, "$1")
@@ -30,9 +30,8 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
   let removed = 0
   let currentFile: string | undefined
   let sawGitHeaderForFile = false
-  let curOld = 0
-  let curNew = 0
-  let inHunk = false
+  let oldPath: string | undefined
+  let hunk: { oldRemaining: number; newRemaining: number; oldLine: number; newLine: number } | undefined
 
   const registerFile = (filePath: string) => {
     currentFile = filePath
@@ -50,7 +49,7 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
 
   for (const line of rawLines) {
     if (line.startsWith("diff --git ")) {
-      inHunk = false
+      hunk = undefined
       sawGitHeaderForFile = true
       const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line)
       const filePath = match ? cleanDiffPath(match[2]!) : line.slice("diff --git ".length).trim()
@@ -60,7 +59,7 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
     }
 
     if (
-      !inHunk &&
+      !hunk &&
       (line.startsWith("index ") ||
         line.startsWith("old mode ") ||
         line.startsWith("new mode ") ||
@@ -80,17 +79,18 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
       continue
     }
 
-    if (!inHunk && line.startsWith("--- ")) {
+    if (!hunk && line.startsWith("--- ")) {
       const p = cleanDiffPath(line.slice(4).split("\t")[0] ?? "")
+      oldPath = p && p !== "/dev/null" ? p : undefined
       if (!sawGitHeaderForFile && p && p !== "/dev/null" && !currentFile) {
         currentFile = p
       }
       continue
     }
 
-    if (!inHunk && line.startsWith("+++ ")) {
+    if (!hunk && line.startsWith("+++ ")) {
       const p = cleanDiffPath(line.slice(4).split("\t")[0] ?? "")
-      const resolved = p && p !== "/dev/null" ? p : currentFile
+      const resolved = p && p !== "/dev/null" ? p : (oldPath ?? currentFile)
       if (resolved && !sawGitHeaderForFile) {
         registerFile(resolved)
         lines.push({ kind: "file", sign: "", text: resolved, filePath: resolved })
@@ -102,55 +102,61 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
     }
 
     if (line.startsWith("Binary files ")) {
-      inHunk = false
+      hunk = undefined
       lines.push({ kind: "meta", sign: "", text: line, filePath: currentFile })
       continue
     }
 
-    const hunk = HUNK_RE.exec(line)
-    if (hunk) {
-      inHunk = true
-      curOld = Number(hunk[1])
-      curNew = Number(hunk[2])
+    const header = HUNK_RE.exec(line)
+    if (header) {
+      const oldRemaining = header[2] === undefined ? 1 : Number(header[2])
+      const newRemaining = header[4] === undefined ? 1 : Number(header[4])
+      hunk =
+        oldRemaining === 0 && newRemaining === 0
+          ? undefined
+          : { oldRemaining, newRemaining, oldLine: Number(header[1]), newLine: Number(header[3]) }
       lines.push({ kind: "hunk", sign: "", text: line, filePath: currentFile })
       continue
     }
 
-    if (inHunk) {
+    if (hunk) {
+      if (line.startsWith("\\")) {
+        lines.push({ kind: "meta", sign: "", text: line, filePath: currentFile })
+        continue
+      }
       if (line.startsWith("+")) {
         added++
         lines.push({
           kind: "add",
           sign: "+",
           text: line.slice(1).replace(/\t/g, "  "),
-          newLine: curNew++,
+          newLine: hunk.newLine++,
           filePath: currentFile,
         })
-        continue
-      }
-      if (line.startsWith("-")) {
+        hunk.newRemaining--
+      } else if (line.startsWith("-")) {
         removed++
         lines.push({
           kind: "del",
           sign: "-",
           text: line.slice(1).replace(/\t/g, "  "),
-          oldLine: curOld++,
+          oldLine: hunk.oldLine++,
           filePath: currentFile,
         })
-        continue
+        hunk.oldRemaining--
+      } else {
+        lines.push({
+          kind: "ctx",
+          sign: " ",
+          text: (line.startsWith(" ") ? line.slice(1) : line).replace(/\t/g, "  "),
+          oldLine: hunk.oldLine++,
+          newLine: hunk.newLine++,
+          filePath: currentFile,
+        })
+        hunk.oldRemaining--
+        hunk.newRemaining--
       }
-      if (line.startsWith("\\")) {
-        lines.push({ kind: "meta", sign: "", text: line, filePath: currentFile })
-        continue
-      }
-      lines.push({
-        kind: "ctx",
-        sign: " ",
-        text: (line.startsWith(" ") ? line.slice(1) : line).replace(/\t/g, "  "),
-        oldLine: curOld++,
-        newLine: curNew++,
-        filePath: currentFile,
-      })
+      if (hunk.oldRemaining <= 0 && hunk.newRemaining <= 0) hunk = undefined
     } else if (line.trim()) {
       lines.push({ kind: "meta", sign: "", text: line, filePath: currentFile })
     }
@@ -224,6 +230,11 @@ export interface GitDiffResult {
 export function computeGitDiff(options: { path?: string; base?: string; cwd?: string }): GitDiffResult {
   const baseCwd = options.cwd || process.cwd()
   const absTarget = options.path ? resolve(baseCwd, options.path) : undefined
+  const requestedBase = options.base?.trim()
+  const isStaged = requestedBase === "staged" || requestedBase === "--cached"
+  if (requestedBase?.startsWith("-") && !isStaged) {
+    return { diff: "", base: requestedBase, path: absTarget, error: `Invalid diff base "${requestedBase}"` }
+  }
   let gitCwd = baseCwd
   if (absTarget && existsSync(absTarget)) {
     try {
@@ -264,8 +275,6 @@ export function computeGitDiff(options: { path?: string; base?: string; cwd?: st
   const relPath = realTarget ? relative(repoRoot, realTarget) : undefined
   const pathArgs = relPath && !relPath.startsWith("..") ? ["--", relPath] : []
 
-  const requestedBase = options.base?.trim()
-  const isStaged = requestedBase === "staged" || requestedBase === "--cached"
   const baseLabel = isStaged ? "staged" : requestedBase || "HEAD"
 
   let res: { ok: boolean; stdout: string; stderr: string }

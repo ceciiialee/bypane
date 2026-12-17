@@ -400,7 +400,7 @@ export class WorkspaceStore {
     let surface: Surface
     switch (input.kind) {
       case "markdown":
-        surface = this.buildMarkdown(id, input, existingNotes, createdAt, now)
+        surface = this.buildMarkdown(id, input, existing, existingNotes, createdAt, now)
         break
       case "file":
         surface = this.buildFileOrImage(id, input, existingNotes, createdAt, now)
@@ -1110,10 +1110,12 @@ export class WorkspaceStore {
   private buildMarkdown(
     id: string,
     input: PresentMarkdownInput,
+    existing: Surface | undefined,
     notes: Surface["notes"],
     createdAt: number,
     now: number,
   ): MarkdownSurface {
+    const prev = existing && existing.kind === "markdown" ? existing : undefined
     if (input.resetChecklist) {
       this.humanChecklistEdits.delete(id)
     }
@@ -1144,6 +1146,7 @@ export class WorkspaceStore {
       title: input.title || "Document",
       content,
       checklist,
+      ...(prev?.checklistDirty && !input.resetChecklist ? { checklistDirty: true } : {}),
       origin: input.origin,
       notes,
       unread: false,
