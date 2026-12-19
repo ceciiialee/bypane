@@ -3,8 +3,8 @@ import type { JsonPatch, Spec } from "@json-render/core"
 import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs"
 import { basename, extname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { runApp } from "tui"
-import { createAgent } from "tui/agent"
+import type { runApp } from "tui"
+import type { createAgent } from "tui/agent"
 import {
   type ActivityEvent,
   type ActivityKind,
@@ -16,13 +16,10 @@ import {
   hasHookActivityInSpool,
   readActivitySpool,
 } from "./activity.ts"
-import { loadDemoSurfaces } from "./demo.ts"
-import { type HookTargetId, ingestHookPayload } from "./hooks.ts"
+import type { HookTargetId } from "./hooks.ts"
 import { type IpcRequestContext, sendIpc, socketPathFor, startIpcServer } from "./ipc.ts"
-import { serveMcpStdio } from "./mcp.ts"
 import { detectCallerOrigin, inspectSessionDiagnostics, resolveSessionKey } from "./multiplexer.ts"
-import { runHooksSubcommand, runMcpSubcommand, runSetupWizard, runSkillSubcommand } from "./setup.ts"
-import { WorkspaceStore } from "./state.ts"
+import type { WorkspaceStore } from "./state.ts"
 import { checkForUpdate, getCachedUpdateInfo, readCurrentVersion, runUpdateCommand } from "./update.ts"
 import type {
   AskMode,
@@ -36,7 +33,6 @@ import type {
   SurfaceOrigin,
   TableColumnDef,
 } from "./types.ts"
-import { bypaneTheme, createBypaneUi } from "./ui.ts"
 
 const HELP_TEXT = `bypane — 2 ms terminal companion pane for coding agents
 
@@ -597,6 +593,7 @@ async function pushDemoToSession(
   reqId: string,
   autoDock: boolean,
 ): Promise<void> {
+  const [{ WorkspaceStore }, { loadDemoSurfaces }] = await Promise.all([import("./state.ts"), import("./demo.ts")])
   const tmp = new WorkspaceStore(session)
   loadDemoSurfaces(tmp)
   for (const s of tmp.surfaces) {
@@ -690,8 +687,15 @@ async function runTuiMode(
   loadDemo: boolean,
   opts?: { ensureActivity?: boolean; activityTitle?: string; activityDemo?: boolean },
 ): Promise<void> {
+  const [{ runApp }, { createAgent }, { WorkspaceStore }, { bypaneTheme, createBypaneUi }] = await Promise.all([
+    import("tui"),
+    import("tui/agent"),
+    import("./state.ts"),
+    import("./ui.ts"),
+  ])
   const store = new WorkspaceStore(session)
   if (loadDemo) {
+    const { loadDemoSurfaces } = await import("./demo.ts")
     loadDemoSurfaces(store)
   } else if (opts?.activityDemo) {
     store.ingestActivity(createDemoActivityEvents(), {
@@ -785,6 +789,7 @@ async function main(): Promise<void> {
     const harness: HookTargetId =
       harnessRaw === "codex" || harnessRaw === "agy" || harnessRaw === "opencode" ? harnessRaw : "claude"
     try {
+      const { ingestHookPayload } = await import("./hooks.ts")
       const raw = await readStdinAll()
       await ingestHookPayload(harness, raw, strFlag(parsed.flags, "session"))
     } catch {
@@ -810,15 +815,18 @@ async function main(): Promise<void> {
   if (parsed.command === "mcp") {
     const sub = parsed.positionals[0]
     if (sub) {
+      const { runMcpSubcommand } = await import("./setup.ts")
       const code = runMcpSubcommand(sub, parsed.flags)
       if (code !== 0) process.exit(code)
       return
     }
+    const { serveMcpStdio } = await import("./mcp.ts")
     serveMcpStdio(session)
     return
   }
 
   if (parsed.command === "setup") {
+    const { runSetupWizard } = await import("./setup.ts")
     await runSetupWizard({
       yes: Boolean(parsed.flags.yes),
       skipInstall: Boolean(parsed.flags["no-install"]),
@@ -831,12 +839,14 @@ async function main(): Promise<void> {
   }
 
   if (parsed.command === "skill") {
+    const { runSkillSubcommand } = await import("./setup.ts")
     const code = runSkillSubcommand(parsed.positionals[0], parsed.flags)
     if (code !== 0) process.exit(code)
     return
   }
 
   if (parsed.command === "hooks") {
+    const { runHooksSubcommand } = await import("./setup.ts")
     const code = runHooksSubcommand(parsed.positionals[0], parsed.flags, undefined, parsed.positionals.slice(1))
     if (code !== 0) process.exit(code)
     return
