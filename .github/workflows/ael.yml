@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       AEL_VERSION: v0.3.0
+      AEL_SHA256_X86_64: 77fb50379f891f3ae3923cd16dbd9d64b5da8dfcbc3b19fc58583ac9240c4b4c
+      AEL_SHA256_AARCH64: 09456de5f2de2560cd496b8509034458077e1db5ab458e19edc652a643d38ecb
       AEL_NO_DAEMON: "1"
     steps:
       - name: Check out repository
@@ -25,7 +27,27 @@ jobs:
       - name: Install AEL
         run: |
           set -euo pipefail
-          curl -fsSL https://ael.sh | sh
+          case "$(uname -m)" in
+            x86_64|amd64)
+              asset="ael-x86_64-unknown-linux-gnu.tar.gz"
+              expected_sha256="${AEL_SHA256_X86_64}"
+              ;;
+            aarch64|arm64)
+              asset="ael-aarch64-unknown-linux-gnu.tar.gz"
+              expected_sha256="${AEL_SHA256_AARCH64}"
+              ;;
+            *)
+              echo "Unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL -o "$work/$asset" "https://github.com/0xff-ai/ael/releases/download/${AEL_VERSION}/${asset}"
+          printf '%s  %s\n' "$expected_sha256" "$work/$asset" | sha256sum -c -
+          tar -xzf "$work/$asset" -C "$work" ael
+          mkdir -p "$HOME/.local/bin"
+          install -m 755 "$work/ael" "$HOME/.local/bin/ael"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/ael" --version
 
