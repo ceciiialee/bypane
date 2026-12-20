@@ -1,0 +1,46 @@
+name: AEL
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ael:
+    name: AEL
+    runs-on: ubuntu-latest
+    env:
+      AEL_VERSION: v0.3.0
+      AEL_NO_DAEMON: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install AEL
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ael.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ael" --version
+
+      - name: Check pull request against target branch
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          BASE_REF="${GITHUB_BASE_REF}"
+          git fetch --no-tags origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git merge-base --is-ancestor "origin/${BASE_REF}" HEAD
+          ael check --allow-spec-edit --strict --base "origin/${BASE_REF}"
+          ael diff --base "origin/${BASE_REF}" --fail-on-breaking HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check main branch
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          ael check --strict
