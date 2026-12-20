@@ -1,0 +1,3 @@
+# Require owner review for AEL specs, pins, and CI enforcement
+/.ael/ @ceciiialee
+/.github/ @ceciiialee
