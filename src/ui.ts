@@ -128,6 +128,7 @@ export function createBypaneUi(
     "g",
     "y",
     "w",
+    "x",
     "q",
     "?",
     "[",
@@ -607,7 +608,8 @@ export function createBypaneUi(
 
   function drawMarkdownSurface(frame: Frame, body: Rect, surface: MarkdownSurface) {
     const hasChecklist = surface.checklist.length > 0
-    const checklistRows = hasChecklist ? Math.min(7, surface.checklist.length + 2) : 0
+    const checklistCollapsed = hasChecklist && surface.checklistCollapsed !== false
+    const checklistRows = hasChecklist ? (checklistCollapsed ? 1 : Math.min(7, surface.checklist.length + 2)) : 0
     const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
     const [docArea, checkArea, noteArea] = split(body, "rows", [-1, checklistRows, notesRows])
 
@@ -644,17 +646,27 @@ export function createBypaneUi(
       )
     }
 
-    if (hasChecklist && checkArea && checkArea.rows >= 2) {
-      rule(frame, checkArea.y, checkArea)
+    if (hasChecklist && checkArea && checkArea.rows >= 1) {
       const done = surface.checklist.filter((c) => c.checked).length
-      text(
-        frame,
-        checkArea.x + 1,
-        checkArea.y,
-        ` Checklist (${done}/${surface.checklist.length}) · Tab to toggle `,
-        frame.theme.primary,
-        checkArea,
-      )
+      if (checklistCollapsed || checkArea.rows < 2) {
+        text(
+          frame,
+          checkArea.x + 1,
+          checkArea.y,
+          ` ▸ Checklist (${done}/${surface.checklist.length}) · 'x' expand `,
+          frame.theme.muted,
+          checkArea,
+        )
+      } else {
+        rule(frame, checkArea.y, checkArea)
+        text(
+          frame,
+          checkArea.x + 1,
+          checkArea.y,
+          ` ▾ Checklist (${done}/${surface.checklist.length}) · Tab toggle · 'x' collapse `,
+          frame.theme.primary,
+          checkArea,
+        )
       const listRect: Rect = {
         x: checkArea.x + 1,
         y: checkArea.y + 1,
@@ -680,6 +692,7 @@ export function createBypaneUi(
           releaseWorkspaceHotkeys(frame, CHECKLIST_RELEASED_KEYS)
         },
       )
+      }
     }
 
     if (noteArea && notesRows > 0) {
@@ -1648,7 +1661,7 @@ export function createBypaneUi(
         if (active.kind === "file") hints.push("d diff", "o open")
         if (active.kind === "diff" && active.path) hints.push("f file", "o open")
         if (active.kind === "image") hints.push("o open")
-        if (active.kind === "markdown" && active.checklist.length > 0) hints.push("Tab checks")
+        if (active.kind === "markdown" && active.checklist.length > 0) hints.push(active.checklistCollapsed !== false ? "x expand" : "Tab checks · x hide")
         if (active.kind === "markdown" || (active.kind === "file" && !active.binary) || active.kind === "diff") {
           hints.push("drag select")
         }
@@ -1843,6 +1856,7 @@ export function createBypaneUi(
             const rows: [string, string][] = [
               ["1–9 / [ / ]", "Switch surfaces (or click tabs)"],
               ["Tab", "Cycle focus (body / checklist / filter / tabs)"],
+              ["x", "Collapse / expand markdown checklist"],
               ["/  or  Ctrl+F", "Filter table, log, or activity live"],
               ["v / Space / Enter", "Activity: switch view, expand group, open file"],
               ["d / f", "Open git diff (from Activity/file) / open full file (from diff)"],
@@ -2189,6 +2203,11 @@ export function createBypaneUi(
         focus: true,
       })
       store.setToast(`Opened ${opened.title}`, "info", 1800)
+      return true
+    }
+    if (ch === "x" && active?.kind === "markdown" && active.checklist.length > 0) {
+      active.checklistCollapsed = active.checklistCollapsed === false
+      store.setToast(active.checklistCollapsed ? "Checklist collapsed" : "Checklist expanded", "info", 1400)
       return true
     }
     if (ch === "w" && active) {

@@ -113,6 +113,9 @@ test("Markdown surface syncs checklist toggles, saves notes, and sends structure
   assert.ok(initial.includes("Ship Plan"))
   assert.ok(initial.includes("Checklist (1/2)"))
 
+  // Checklist strip defaults to collapsed — expand it with 'x' first.
+  app.press("x")
+
   // Tab from ScrollArea to CheckboxGroup, move to second task, toggle with Space.
   app.press("tab")
   app.press("down")
@@ -3379,6 +3382,7 @@ test("Quoted notes on Markdown omit the checklist, and 's' sends even when a che
   app.press("enter")
   assert.equal(sent.length, 1)
 
+  app.press("x") // expand the collapsed checklist strip
   app.press("tab") // focus CheckboxGroup ("Ship release" / "Sync docs")
   app.press("s")
   assert.equal(sent.length, 2, "'s' must send instead of being swallowed by checklist typeahead")

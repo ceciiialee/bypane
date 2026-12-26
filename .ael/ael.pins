@@ -40,7 +40,7 @@
         },
         "test::bypane.test::quoted_notes_on_markdown_omit_the_checklist_and_s_sends_even_when_a_checklist_with_s_items_has_focus": {
           "file": "test/bypane.test.ts",
-          "body_hash": "2b611b31503f04bf68a92533242d3270c12ca058c6b100afe31ef5769fc0845b"
+          "body_hash": "b5b7d6742b6f9c39c253df51dad9b0c63e6413d31469ebd0144ff70843c35182"
         },
         "test::upstream-regressions.test::checklist_already_sent_does_not_reappear_alongside_a_new_note_after_refresh": {
           "file": "test/upstream-regressions.test.ts",
@@ -136,7 +136,7 @@
       "verifier_symbols": {
         "test::bypane.test::quoted_notes_on_markdown_omit_the_checklist_and_s_sends_even_when_a_checklist_with_s_items_has_focus": {
           "file": "test/bypane.test.ts",
-          "body_hash": "2b611b31503f04bf68a92533242d3270c12ca058c6b100afe31ef5769fc0845b"
+          "body_hash": "b5b7d6742b6f9c39c253df51dad9b0c63e6413d31469ebd0144ff70843c35182"
         }
       }
     },

@@ -1147,6 +1147,7 @@ export class WorkspaceStore {
       content,
       checklist,
       ...(prev?.checklistDirty && !input.resetChecklist ? { checklistDirty: true } : {}),
+      ...(prev?.checklistCollapsed !== undefined ? { checklistCollapsed: prev.checklistCollapsed } : {}),
       origin: input.origin,
       notes,
       unread: false,

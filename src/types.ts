@@ -72,6 +72,8 @@ export interface MarkdownSurface extends SurfaceBase {
   checklist: ChecklistItem[]
   /** True after the user toggles a checklist item until sent via `s`. */
   checklistDirty?: boolean
+  /** When true, the bottom checklist strip renders as a collapsed one-line header. */
+  checklistCollapsed?: boolean
   /** Active user-highlighted fragment in the Markdown preview. */
   selection?: TextSelection
 }
